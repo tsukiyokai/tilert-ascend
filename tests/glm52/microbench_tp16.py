@@ -898,9 +898,10 @@ def _run_multi_die(args, so_path: Path) -> dict:
     ffn_ops = getattr(torch.ops, FFN_NAMESPACE)
     bench_lib = BenchLibrary(so_path)
     bench_lib.initialize(rank, rank, ranks, endpoint, 128 << 20)
-    win = Window(bench_lib, 32)
-    base = make_tp16_inputs(dev, seq_len=args.seq_len, local_experts=16)
     stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        win = Window(bench_lib, 32)
+    base = make_tp16_inputs(dev, seq_len=args.seq_len, local_experts=16)
     results = {}
     try:
         with torch.inference_mode():

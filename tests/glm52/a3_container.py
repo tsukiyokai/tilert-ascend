@@ -1120,6 +1120,7 @@ def build_up_source_tar_cmd(repo_root: Path = REPO_ROOT) -> list[str]:
     return [
         "tar",
         "--exclude=.git",
+        "--exclude=./.venv",
         "--exclude=./tests/.artifacts",
         "--exclude=./tests/glm52/whole_layer",
         "--exclude=./docs/evidence",

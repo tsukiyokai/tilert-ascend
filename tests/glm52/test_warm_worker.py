@@ -427,6 +427,7 @@ def test_a3_container_sync_source_prestage_probe_and_du_timeout(
     assert ac.du_timeout_for_item("model-raw") == 60
     assert ac.du_timeout_for_item("ckpt") == 15
     up_tar_cmd = ac.build_up_source_tar_cmd(repo)
+    assert "--exclude=./.venv" in up_tar_cmd
     assert "--exclude=./docs/evidence" in up_tar_cmd
     assert "--exclude=./docs/assets" in up_tar_cmd
     assert "--exclude=./docs/reference" in up_tar_cmd

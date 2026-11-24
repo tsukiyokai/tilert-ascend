@@ -213,6 +213,18 @@ def test_l78_effective_digest_ignores_main_chain_only_edits(
     cal.build_draft_l78_k110419(src_dir=mk_copy, out_dir=out, k_sfa=1024, world_size=16)
     assert len(calls) == 1
 
+    attn_h = mk_copy / "local/attention/source/tests/glm52/whole_layer/attention_native.h"
+    orig_attn = attn_h.read_text(encoding="utf-8")
+    attn_h.write_text(
+        orig_attn.replace(
+            "#ifdef K112840_UNION_SFA\n",
+            "#ifdef K112840_UNION_SFA\n// union-sfa-edit\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cal._l78_variant_digest(mk_copy, 110419, 1024, world_size=16) == base_vdig
+
     edited_active = edited_kern.replace(
         "if (q_len <= 0)",
         "if (q_len < 0)",

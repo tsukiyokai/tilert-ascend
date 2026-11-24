@@ -571,7 +571,9 @@ def _strip_inactive_branches_from_lines(
         arg = parts[1].strip() if len(parts) > 1 else ""
         if kw in ("define", "undef"):
             m_id = arg.split("(", 1)[0].split(None, 1)[0] if arg else ""
-            if parent_active and (m_id in defined_macros or unset_macro_fn(m_id)):
+            if parent_active and m_id not in tainted_macros and (
+                m_id in defined_macros or unset_macro_fn(m_id)
+            ):
                 return raw_bytes
             if parent_active:
                 out.append(raw_line.encode("utf-8"))
