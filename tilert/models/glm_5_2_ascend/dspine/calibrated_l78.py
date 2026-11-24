@@ -178,14 +178,16 @@ def select_optimal_w_act(
     min_w_act: int = 8,
     t_base_ms: float = 47.0,
     c_w_ms: float = 0.72,
+    max_w_act: int | None = None,
 ) -> int:
-    if min_w_act <= 0 or min_w_act >= width:
-        return int(width)
+    eff_max_w = int(width) if max_w_act is None else min(int(width), int(max_w_act))
+    if min_w_act <= 0 or min_w_act >= eff_max_w:
+        return eff_max_w
     vals = raw_lps.tolist() if isinstance(raw_lps, torch.Tensor) else list(raw_lps)
     e_tau = 0.0
     best_tpot = 1.0e30
-    best_w = int(width)
-    for r in range(int(width)):
+    best_w = eff_max_w
+    for r in range(eff_max_w):
         if r == 0:
             p_r = 1.0
         else:

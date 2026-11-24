@@ -168,6 +168,7 @@ class Glm52AscendShowHands:
         t_base_ms: float | None = None,
         c_w_ms: float | None = None,
         min_w_act: int | None = None,
+        max_w_act: int | None = None,
         p_stop: float | None = None,
     ) -> None:
         self.cfg = cfg
@@ -187,6 +188,7 @@ class Glm52AscendShowHands:
         self.t_base_ms = t_base_ms
         self.c_w_ms = c_w_ms
         self.min_w_act = min_w_act
+        self.max_w_act = max_w_act
         self.p_stop = p_stop
         self.device = None
         self.libraries = None
@@ -609,6 +611,7 @@ class Glm52AscendShowHands:
             beta_depth=eff_beta_depth,
             k_sfa=self.k_sfa,
             min_w_act=eff_min_w_act,
+            max_w_act=self.max_w_act,
             t_base_ms=eff_t_base_ms,
             c_w_ms=eff_c_w_ms,
             narrow_topk=True,

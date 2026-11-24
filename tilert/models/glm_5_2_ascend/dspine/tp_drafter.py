@@ -419,6 +419,7 @@ class CalibratedL78V3Runner:
         beta_depth: float | None = None,
         k_sfa: int = 1024,
         min_w_act: int = 10,
+        max_w_act: int | None = None,
         t_base_ms: float = 41.5,
         c_w_ms: float = 0.68,
         narrow_topk: bool = False,
@@ -467,6 +468,12 @@ class CalibratedL78V3Runner:
         if self.k_sfa not in (512, 1024, 2048):
             raise ValueError(f"Unsupported k_sfa: {self.k_sfa}")
         self.min_w_act = int(min_w_act)
+        self.max_w_act = None if max_w_act is None else int(max_w_act)
+        self.packed_min_w_act = (
+            ((self.max_w_act & 0xFF) << 8) | (self.min_w_act & 0xFF)
+            if self.max_w_act is not None and 0 < self.max_w_act < self.w
+            else self.min_w_act
+        )
         self.t_base_ms = float(t_base_ms)
         self.c_w_ms = float(c_w_ms)
         self.narrow_topk = bool(narrow_topk)
@@ -790,7 +797,7 @@ class CalibratedL78V3Runner:
             int(self.wt.max_d),
             int(self.k_sfa),
             int(self.w),
-            int(self.min_w_act),
+            int(self.packed_min_w_act),
             int(self.max_pool_size),
             int(self.st["num_full_seq_ptrs"]),
             int(self.st["has_mc2_mask"]),
@@ -1411,7 +1418,7 @@ class CalibratedL78V3Runner:
             stream_ptr,
             self.sync_addr,
             self.w,
-            self.min_w_act,
+            self.packed_min_w_act,
             self.max_pool_size,
             self.st["num_full_seq_ptrs"],
             self.st["has_mc2_mask"],

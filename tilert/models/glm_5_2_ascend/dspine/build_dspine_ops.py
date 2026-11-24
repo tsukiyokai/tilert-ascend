@@ -1664,12 +1664,15 @@ __aicore__ inline void RunBuildTreeV3(
                 }
             }
 
-            int32_t w_act = width;
-            if (min_w_act > 0 && min_w_act < width) {
+            const int32_t eff_min_w = min_w_act & 0xFF;
+            const int32_t raw_max_w = (min_w_act >> 8) & 0xFF;
+            const int32_t eff_max_w = (raw_max_w > 0 && raw_max_w < width) ? raw_max_w : width;
+            int32_t w_act = eff_max_w;
+            if (eff_min_w > 0 && eff_min_w < eff_max_w) {
                 for (int32_t r = 0; r < 32; ++r) {
                     if (r == 0) {
                         ub_rlp_sel.SetValue(r, 0.0F);
-                    } else if (r < width) {
+                    } else if (r < eff_max_w) {
                         float rlp = ub_prlp.GetValue(ub_best_pid.GetValue(r));
                         if (rlp < -20.0F) {
                             rlp = -20.0F;
@@ -1688,11 +1691,11 @@ __aicore__ inline void RunBuildTreeV3(
 
                 float e_tau = 0.0F;
                 float best_tpot = 1.0e30F;
-                int32_t best_w = width;
-                for (int32_t r = 0; r < width; ++r) {
+                int32_t best_w = eff_max_w;
+                for (int32_t r = 0; r < eff_max_w; ++r) {
                     e_tau += ub_p_sel.GetValue(r);
                     const int32_t cand_w = r + 1;
-                    if (cand_w >= min_w_act && ((cand_w & 1) == 0 || cand_w == width)) {
+                    if (cand_w >= eff_min_w && ((cand_w & 1) == 0 || cand_w == width)) {
                         const float est_tpot =
                             (t_base_ms + c_w_ms * static_cast<float>(cand_w)) / e_tau;
                         if (est_tpot <= best_tpot) {

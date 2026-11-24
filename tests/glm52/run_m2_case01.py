@@ -350,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--t-base-ms", type=float, default=None)
     parser.add_argument("--c-w-ms", type=float, default=None)
     parser.add_argument("--min-w-act", type=int, default=None)
+    parser.add_argument("--max-w-act", type=int, default=None)
     parser.add_argument("--p-stop", type=float, default=None)
     parser.add_argument("--report-dir", default=None)
     parser.add_argument("--out-json", default="/tmp/m2_case01_summary.json")
@@ -420,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
         runner_kw["c_w_ms"] = float(args.c_w_ms)
     if args.min_w_act is not None:
         runner_kw["min_w_act"] = int(args.min_w_act)
+    if args.max_w_act is not None:
+        runner_kw["max_w_act"] = int(args.max_w_act)
     if args.p_stop is not None:
         runner_kw["p_stop"] = float(args.p_stop)
     runner = Glm52AscendShowHands(
