@@ -752,22 +752,26 @@ def _run_single_die(args, so_path: Path, prof_so_path: Path | None) -> dict:
 
             call_idx()
             torch.npu.synchronize()
-            topk_bytes = m * 2048 * 4
-            topk_src = state["idx_scratch"].narrow(0, state["idx_offsets"]["topk"], topk_bytes)
-            state["selected"].view(-1).copy_(topk_src.view(torch.int32))
-            call_sh(resolve_mode=1)
-            call_moe()
-            torch.npu.synchronize()
-
             cur_idx = state["partial_idx"].cpu().view(torch.uint16)
+            if int((state["selected"] != 0).sum().item()) == 0:
+                g_tk = torch.Generator().manual_seed(2000 + m)
+                rand_tk = torch.randint(
+                    0,
+                    max(1, base["seq_len"] - m),
+                    (m, 1, 2048),
+                    generator=g_tk,
+                    dtype=torch.int32,
+                )
+                state["selected"].copy_(_nd(rand_tk.to(dev)))
             cur_topk = state["selected"].cpu()
-            cur_sh = state["partial_sh"].cpu().view(torch.uint16)
-            cur_moe_routed = state["bridge"][11][:m].cpu().view(torch.uint16)
-            cur_moe_shared = state["body"][19][:m].cpu().view(torch.uint16)
-
             idx_med, idx_min = bench_graph(
                 stream, call_idx, warmup=args.warmup, iters=args.iters, pairs=args.pairs
             )
+            graph_idx = bool(torch.equal(state["partial_idx"].cpu().view(torch.uint16), cur_idx))
+
+            call_sh(resolve_mode=1)
+            torch.npu.synchronize()
+            cur_sh = state["partial_sh"].cpu().view(torch.uint16)
             sh_med, sh_min = bench_graph(
                 stream,
                 lambda: call_sh(resolve_mode=2),
@@ -775,13 +779,19 @@ def _run_single_die(args, so_path: Path, prof_so_path: Path | None) -> dict:
                 iters=args.iters,
                 pairs=args.pairs,
             )
+            graph_sh = bool(torch.equal(state["partial_sh"].cpu().view(torch.uint16), cur_sh))
+
+            call_moe()
+            torch.npu.synchronize()
+            cur_moe_routed = state["bridge"][11][:m].cpu().view(torch.uint16)
+            cur_moe_shared = state["body"][19][:m].cpu().view(torch.uint16)
             moe_med, moe_min = bench_graph(
                 stream, call_moe, warmup=args.warmup, iters=args.iters, pairs=args.pairs
             )
 
             graph_checks = {
-                "idx": bool(torch.equal(state["partial_idx"].cpu().view(torch.uint16), cur_idx)),
-                "sh": bool(torch.equal(state["partial_sh"].cpu().view(torch.uint16), cur_sh)),
+                "idx": graph_idx,
+                "sh": graph_sh,
                 "moe_routed": bool(
                     torch.equal(state["bridge"][11][:m].cpu().view(torch.uint16), cur_moe_routed)
                 ),

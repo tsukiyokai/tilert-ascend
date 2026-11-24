@@ -204,7 +204,7 @@ void BenchSharedAttnKernel(
         addresses.body.rows <= 32)
         ? reinterpret_cast<GM_ADDR>(ws_ptr + (15ULL << 20))
         : nullptr;
-    bool resolved_ok = (need_resolve == 2);
+    bool resolved_ok = (need_resolve == 2) && (active_rows >= 8);
 
     const int64_t ts0 = GetSystemCycle();
     if (include_norm != 0) {
