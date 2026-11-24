@@ -849,16 +849,13 @@ def _static_routing_prior(
     gb = gate_bias.detach().cpu().float().reshape(-1)
     pg = post_gamma.detach().cpu().float().reshape(1, -1)
     scores = torch.sigmoid((x_probe * pg) @ gw.t()) + gb
-    if int(world_size) == 16:
-        idx = torch.topk(scores, 8, dim=-1).indices
-    else:
-        g_scores = scores.view(-1, world_size, local_experts)
-        top4_g = torch.topk(torch.topk(g_scores, 2, dim=-1).values.sum(dim=-1), 4, dim=-1).indices
-        mask = torch.zeros_like(g_scores, dtype=torch.bool).scatter_(
-            1, top4_g.unsqueeze(-1).expand(-1, -1, local_experts), True
-        )
-        masked_s = scores.masked_fill(~mask.view(-1, world_size * local_experts), -1e9)
-        idx = torch.topk(masked_s, 8, dim=-1).indices
+    g_scores = scores.view(-1, world_size, local_experts)
+    top4_g = torch.topk(torch.topk(g_scores, 2, dim=-1).values.sum(dim=-1), 4, dim=-1).indices
+    mask = torch.zeros_like(g_scores, dtype=torch.bool).scatter_(
+        1, top4_g.unsqueeze(-1).expand(-1, -1, local_experts), True
+    )
+    masked_s = scores.masked_fill(~mask.view(-1, world_size * local_experts), -1e9)
+    idx = torch.topk(masked_s, 8, dim=-1).indices
     freq = torch.bincount(idx.reshape(-1), minlength=world_size * local_experts).float()
     return freq / freq.sum().clamp(min=1.0)
 

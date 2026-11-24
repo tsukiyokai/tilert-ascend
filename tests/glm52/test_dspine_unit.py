@@ -169,6 +169,15 @@ def test_calibrated_l78_v3_folding_and_p2_controls():
     assert select_optimal_w_act(low_conf, width=16, min_w_act=8, t_base_ms=47.0, c_w_ms=0.72) == 8
     assert select_optimal_w_act(high_conf, width=16, min_w_act=8, t_base_ms=47.0, c_w_ms=0.72) == 16
     assert select_optimal_w_act(low_conf, width=16, min_w_act=16, t_base_ms=47.0, c_w_ms=0.72) == 16
+    assert select_optimal_w_act(low_conf, width=16, min_w_act=6, max_w_act=0) == 6
+    assert select_optimal_w_act(low_conf, width=16, min_w_act=6, max_w_act=-1) == 6
+    assert select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=14) == 14
+    for bad_max in (1, 4, 7):
+        try:
+            select_optimal_w_act(low_conf, width=16, min_w_act=6, max_w_act=bad_max)
+            raise AssertionError(f"Expected ValueError for max_w_act={bad_max}")
+        except ValueError:
+            pass
 
     torch.manual_seed(73)
     h = 6144

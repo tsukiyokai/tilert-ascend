@@ -366,6 +366,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.width not in WIDTHS:
         raise ValueError(f"Unsupported width: {args.width} (expected in {WIDTHS})")
+    if args.min_w_act is not None and not 0 <= int(args.min_w_act) <= 255:
+        raise ValueError(f"min_w_act out of [0, 255]: {args.min_w_act}")
+    if args.max_w_act is not None and int(args.max_w_act) > 0:
+        eff_max_w = min(int(args.width), int(args.max_w_act))
+        if eff_max_w < int(args.width) and (eff_max_w & 1) != 0:
+            raise ValueError(f"max_w_act {eff_max_w} must be even when < width {args.width}")
+        if args.min_w_act is not None and eff_max_w < int(args.min_w_act):
+            raise ValueError(f"max_w_act {eff_max_w} < min_w_act {args.min_w_act}")
     args.warmups, args.formals, check_serial = resolve_trial_protocol(
         args.warmups,
         args.formals,

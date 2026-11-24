@@ -590,6 +590,20 @@ class Glm52AscendShowHands:
             ]
         eff_beta_depth = 0.0 if self.beta_depth is None else float(self.beta_depth)
         eff_min_w_act = (6 if is_tp16 else 10) if self.min_w_act is None else int(self.min_w_act)
+        if not 0 <= eff_min_w_act <= 255:
+            raise ValueError(f"min_w_act out of [0, 255]: {eff_min_w_act}")
+        eff_max_w_act = (
+            None
+            if self.max_w_act is None or int(self.max_w_act) <= 0
+            else min(int(self.width), int(self.max_w_act))
+        )
+        if eff_max_w_act is not None:
+            if eff_max_w_act < int(self.width) and (eff_max_w_act & 1) != 0:
+                raise ValueError(
+                    f"max_w_act {eff_max_w_act} must be even when < width {self.width}"
+                )
+            if eff_max_w_act < eff_min_w_act:
+                raise ValueError(f"max_w_act {eff_max_w_act} < min_w_act {eff_min_w_act}")
         eff_t_base_ms = (
             (30.0 if is_tp16 else 41.5) if self.t_base_ms is None else float(self.t_base_ms)
         )

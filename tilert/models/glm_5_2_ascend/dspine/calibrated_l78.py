@@ -180,7 +180,16 @@ def select_optimal_w_act(
     c_w_ms: float = 0.72,
     max_w_act: int | None = None,
 ) -> int:
-    eff_max_w = int(width) if max_w_act is None else min(int(width), int(max_w_act))
+    eff_max_w = (
+        int(width)
+        if max_w_act is None or int(max_w_act) <= 0
+        else min(int(width), int(max_w_act))
+    )
+    if max_w_act is not None and int(max_w_act) > 0:
+        if eff_max_w < int(width) and (eff_max_w & 1) != 0:
+            raise ValueError(f"max_w_act {eff_max_w} must be even when < width {width}")
+        if eff_max_w < int(min_w_act):
+            raise ValueError(f"max_w_act {eff_max_w} < min_w_act {min_w_act}")
     if min_w_act <= 0 or min_w_act >= eff_max_w:
         return eff_max_w
     vals = raw_lps.tolist() if isinstance(raw_lps, torch.Tensor) else list(raw_lps)

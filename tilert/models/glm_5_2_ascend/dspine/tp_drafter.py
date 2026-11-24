@@ -468,7 +468,16 @@ class CalibratedL78V3Runner:
         if self.k_sfa not in (512, 1024, 2048):
             raise ValueError(f"Unsupported k_sfa: {self.k_sfa}")
         self.min_w_act = int(min_w_act)
-        self.max_w_act = None if max_w_act is None else int(max_w_act)
+        if not 0 <= self.min_w_act <= 255:
+            raise ValueError(f"min_w_act out of [0, 255]: {self.min_w_act}")
+        raw_max_w = None if max_w_act is None else int(max_w_act)
+        self.max_w_act = None if raw_max_w is None or raw_max_w <= 0 else raw_max_w
+        if self.max_w_act is not None:
+            eff_max_w = min(self.w, self.max_w_act)
+            if eff_max_w < self.w and (eff_max_w & 1) != 0:
+                raise ValueError(f"max_w_act {eff_max_w} must be even when < width {self.w}")
+            if eff_max_w < self.min_w_act:
+                raise ValueError(f"max_w_act {eff_max_w} < min_w_act {self.min_w_act}")
         self.packed_min_w_act = (
             ((self.max_w_act & 0xFF) << 8) | (self.min_w_act & 0xFF)
             if self.max_w_act is not None and 0 < self.max_w_act < self.w

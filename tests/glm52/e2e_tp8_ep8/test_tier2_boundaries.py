@@ -1051,6 +1051,12 @@ def test_t2_p2ijkl_rejects_trace_bounds_drift_and_nan_select_optimal_w_act(
             select_optimal_w_act([0.0] * 16, width=16, min_w_act=10, t_base_ms=bad_param)
         with pytest.raises(VerificationError):
             select_optimal_w_act([0.0] * 16, width=16, min_w_act=10, c_w_ms=bad_param)
+    for bad_max in (1, 4, 7):
+        with pytest.raises(VerificationError):
+            select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=bad_max)
+    assert select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=0) == 16
+    assert select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=-1) == 16
+    assert select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=20) == 16
 
 
 def test_t2_p3abc_rejects_unpaired_abba_missing_trial_acc_and_bad_warmups_ms(
@@ -2269,3 +2275,33 @@ def test_t2_alarm_dies_opt_in_guardrails(
     tiny_over_smi = _fake_npu_smi({0: (800004, 10000000)})
     with pytest.raises(ac.IsolationError, match="HBM usage"):
         ac.verify_npu_smi_dies(tiny_over_smi, dies, max_hbm_pct=ac.ALARM_DIE_MAX_HBM_PCT)
+
+
+def test_t2_dspine_calibrated_l78_and_cli_max_w_act_bounds() -> None:
+    import ast
+    from tilert.models.glm_5_2_ascend.ops.build_megakernel import R4_FLAGS
+
+    repo_root = Path(__file__).resolve().parents[3]
+    l78_src = (
+        repo_root / "tilert" / "models" / "glm_5_2_ascend" / "dspine" / "calibrated_l78.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(l78_src)
+    fn_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "select_optimal_w_act"
+    )
+    ns: dict[str, Any] = {"math": math, "torch": SimpleNamespace(Tensor=type("_T", (), {}))}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "calibrated_l78.py", "exec"), ns)
+    fn = ns["select_optimal_w_act"]
+
+    low_conf = [0.0] + [-9.0] * 15
+    assert fn(low_conf, width=16, min_w_act=6, max_w_act=None) == 6
+    assert fn(low_conf, width=16, min_w_act=6, max_w_act=0) == 6
+    assert fn(low_conf, width=16, min_w_act=6, max_w_act=-1) == 6
+    assert fn([0.0] * 16, width=16, min_w_act=6, max_w_act=14) == 14
+    assert fn([0.0] * 16, width=16, min_w_act=6, max_w_act=20) == 16
+    for bad_max in (1, 4, 7):
+        with pytest.raises(ValueError):
+            fn([0.0] * 16, width=16, min_w_act=6, max_w_act=bad_max)
+    assert R4_FLAGS

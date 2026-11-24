@@ -213,6 +213,12 @@ def test_t1_f4_select_optimal_w_act_w16_w24_and_mask() -> None:
     assert w24 in (12, 14, 16, 18, 20, 22, 24)
     assert select_optimal_w_act(lps_w16, width=16, min_w_act=0) == 16
     assert select_optimal_w_act(lps_w16, width=16, min_w_act=16) == 16
+    assert select_optimal_w_act(lps_w16, width=16, min_w_act=6, max_w_act=0) == 8
+    assert select_optimal_w_act(lps_w16, width=16, min_w_act=6, max_w_act=-1) == 8
+    assert select_optimal_w_act([0.0] + [-9.0] * 15, width=16, min_w_act=6, max_w_act=0) == 6
+    assert (
+        select_optimal_w_act([0.0] * 16, width=16, min_w_act=6, max_w_act=14) == 14
+    )
 
 
 def test_t1_f4_collective_split_max_rows_le_16(case01_bundle: Path) -> None:

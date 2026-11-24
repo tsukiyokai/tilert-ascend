@@ -1664,9 +1664,13 @@ __aicore__ inline void RunBuildTreeV3(
                 }
             }
 
-            const int32_t eff_min_w = min_w_act & 0xFF;
+            const int32_t raw_min_w = min_w_act & 0xFF;
             const int32_t raw_max_w = (min_w_act >> 8) & 0xFF;
-            const int32_t eff_max_w = (raw_max_w > 0 && raw_max_w < width) ? raw_max_w : width;
+            int32_t eff_max_w = (raw_max_w > 0 && raw_max_w < width) ? raw_max_w : width;
+            if (eff_max_w < width && (eff_max_w & 1) != 0) {
+                eff_max_w = (eff_max_w > 2) ? (eff_max_w - 1) : ((width >= 2) ? 2 : width);
+            }
+            const int32_t eff_min_w = (raw_min_w > eff_max_w) ? eff_max_w : raw_min_w;
             int32_t w_act = eff_max_w;
             if (eff_min_w > 0 && eff_min_w < eff_max_w) {
                 for (int32_t r = 0; r < 32; ++r) {

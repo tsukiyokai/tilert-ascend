@@ -755,10 +755,25 @@ def select_optimal_w_act(
     min_w_act: int = 8,
     t_base_ms: float = 47.0,
     c_w_ms: float = 0.72,
+    max_w_act: int | None = None,
 ) -> int:
     resolved_width = _validate_width(width, "width")
     if isinstance(min_w_act, bool) or not isinstance(min_w_act, int):
         raise VerificationError(f"min_w_act must be int, got {min_w_act!r}")
+    if max_w_act is not None and (isinstance(max_w_act, bool) or not isinstance(max_w_act, int)):
+        raise VerificationError(f"max_w_act must be int or None, got {max_w_act!r}")
+    eff_max_w = (
+        resolved_width
+        if max_w_act is None or max_w_act <= 0
+        else min(resolved_width, max_w_act)
+    )
+    if max_w_act is not None and max_w_act > 0:
+        if eff_max_w < resolved_width and (eff_max_w & 1) != 0:
+            raise VerificationError(
+                f"max_w_act {eff_max_w} must be even unless equal to width {resolved_width}"
+            )
+        if eff_max_w < min_w_act:
+            raise VerificationError(f"max_w_act {eff_max_w} < min_w_act {min_w_act}")
     base_ms = _validate_positive_finite(t_base_ms, "t_base_ms")
     step_ms = _validate_positive_finite(c_w_ms, "c_w_ms")
     if not isinstance(raw_lps, Sequence) or isinstance(raw_lps, (str, bytes)):
@@ -768,12 +783,12 @@ def select_optimal_w_act(
     validated_lps = [
         _validate_finite_number(val, f"raw_lps[{idx}]") for idx, val in enumerate(raw_lps)
     ]
-    if min_w_act <= 0 or min_w_act >= resolved_width:
-        return resolved_width
+    if min_w_act <= 0 or min_w_act >= eff_max_w:
+        return eff_max_w
     e_tau = 0.0
     best_tpot = 1.0e30
-    best_w = resolved_width
-    for r in range(resolved_width):
+    best_w = eff_max_w
+    for r in range(eff_max_w):
         if r == 0:
             p_r = 1.0
         else:
