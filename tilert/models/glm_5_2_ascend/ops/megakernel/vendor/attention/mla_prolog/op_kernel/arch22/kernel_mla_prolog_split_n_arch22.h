@@ -859,7 +859,12 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::AivProcess(AivOffset& aivOffs
         (baseParams_->mm1BlockNum + baseParams_->mm2BlockNum <= 24U) &&
         (baseParams_->tokenSize <= baseParams_->stepBatchSize);
     const bool parAiv = parCqCkv && !needQnDynamicQuant &&
-        (curVectorBlockNum_ <= 24) && (totalAivs >= 2 * curVectorBlockNum_) &&
+#ifdef K113320_TP16_PARAIV_16
+        (curVectorBlockNum_ <= ((baseParams_->numHeadSize == 4U) ? 16 : 24)) &&
+#else
+        (curVectorBlockNum_ <= 24) &&
+#endif
+        (totalAivs >= 2 * curVectorBlockNum_) &&
 #ifdef K112854_TP16_PROLOG_PAR
         (baseParams_->numHeadSize == 8U || baseParams_->numHeadSize == 4U) &&
 #else

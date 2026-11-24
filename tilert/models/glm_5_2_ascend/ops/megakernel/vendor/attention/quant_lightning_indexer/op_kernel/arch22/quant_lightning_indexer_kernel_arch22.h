@@ -274,6 +274,22 @@ __aicore__ void inline QLIPreload<QLIT>::SplitCore(uint32_t curCoreIdx, uint32_t
                 }
                 return;
             }
+#ifdef L78_W24_INDEXER_24C
+            if (QUERY_GROUPS_NARROW && queryLength > 16 && queryLength <= 24) {
+                coreNum = 4 * CeilDiv(queryLength, constInfo.s1BaseSize);
+                info.bN2Start = info.bN2End = 0;
+                info.gS1Start = info.gS1End = curCoreIdx / 4;
+                const uint32_t cMod = curCoreIdx % 4;
+                info.s2Start = cMod;
+                info.s2End = (cMod == 3U) ? 4U : cMod;
+                if ASCEND_IS_AIV {
+                    info.isLD = tmpBlockIdx < queryLength;
+                    info.ldCubeId = (tmpBlockIdx / constInfo.s1BaseSize) * 4;
+                    info.ldInnerS1Idx = tmpBlockIdx % constInfo.s1BaseSize;
+                }
+                return;
+            }
+#endif
             coreNum = 3 * CeilDiv(queryLength, constInfo.s1BaseSize);
             info.bN2Start = info.bN2End = 0;
             info.gS1Start = info.gS1End = curCoreIdx / 3;

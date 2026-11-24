@@ -158,6 +158,10 @@ def _r4_flags(world_size: int = 8) -> tuple[str, ...]:
             "-DK113100_TP16_PROLOG_CUBE_SYNC=1",
             "-DK112516_SFA_V2=1",
             "-DK113202_PROLOG_IDX_OVERLAP=1",
+            "-DK113320_TP16_PARAIV_16=1",
+            "-DL78_W24_FRONT_K32D=1",
+            "-DL78_W24_FRONT_Q16=1",
+            "-DL78_W24_INDEXER_24C=1",
         )
     return R4_FLAGS
 

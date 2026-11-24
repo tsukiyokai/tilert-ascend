@@ -574,6 +574,180 @@ __aicore__ inline void ProjectKeyKShift32(
     WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
 }
 
+#ifdef L78_W24_FRONT_K32D
+__aicore__ __attribute__((noinline)) void ProjectKeyKShift32Dual(
+    TPipe& pipe, const Config& c, GM_ADDR hidden, GM_ADDR weight,
+    GM_ADDR result, int32_t weight_tile)
+{
+    constexpr int32_t kTile = 16;
+    constexpr int32_t kCols = 32;
+    constexpr int32_t kChunk = 512;
+    constexpr int32_t kSub = 128;
+    constexpr int32_t kA1Elems = kTile * kChunk;
+    constexpr int32_t kB1Elems = kChunk * kCols;
+    constexpr int32_t kL0Elems = kTile * kSub;
+    constexpr int32_t kAccElems = kTile * kTile;
+    const int32_t r1_rem = static_cast<int32_t>(c.rows) - kTile;
+    const int32_t r1_valid = (r1_rem <= 0) ? 1 : ((r1_rem < kTile) ? r1_rem : kTile);
+    TBuf<TPosition::A1> a1_buf;
+    TBuf<TPosition::B1> b1_buf;
+    TBuf<TPosition::A2> a0_b0, a0_b1;
+    TBuf<TPosition::B2> b0_b0, b0_b1;
+    TBuf<TPosition::CO1> c_b;
+    pipe.InitBuffer(a1_buf, 8 * kA1Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(b1_buf, 10 * kB1Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(a0_b0, 4 * kL0Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(a0_b1, 4 * kL0Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(b0_b0, 2 * kL0Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(b0_b1, 2 * kL0Elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(c_b, 4 * kAccElems * sizeof(float));
+    LocalTensor<bfloat16_t> a1 = a1_buf.Get<bfloat16_t>();
+    LocalTensor<bfloat16_t> b1 = b1_buf.Get<bfloat16_t>();
+    LocalTensor<bfloat16_t> a0[2] = {a0_b0.Get<bfloat16_t>(), a0_b1.Get<bfloat16_t>()};
+    LocalTensor<bfloat16_t> b0[2] = {b0_b0.Get<bfloat16_t>(), b0_b1.Get<bfloat16_t>()};
+    LocalTensor<float> c_l0 = c_b.Get<float>();
+    GlobalTensor<bfloat16_t> a_gm, b_gm;
+    GlobalTensor<float> c_gm;
+    a_gm.SetGlobalBuffer((__gm__ bfloat16_t*)hidden, c.capacity * kHidden);
+    b_gm.SetGlobalBuffer((__gm__ bfloat16_t*)weight, kKeyColumns * kHidden);
+    c_gm.SetGlobalBuffer((__gm__ float*)result, c.capacity * kKeyColumns);
+    Nd2NzParams copy_a0{};
+    copy_a0.ndNum = 1;
+    copy_a0.nValue = kTile;
+    copy_a0.dValue = kChunk;
+    copy_a0.srcDValue = kHidden;
+    copy_a0.dstNzC0Stride = kTile;
+    copy_a0.dstNzNStride = 1;
+    Nd2NzParams copy_a1 = copy_a0;
+    copy_a1.nValue = r1_valid;
+    Nd2NzParams copy_b{};
+    copy_b.ndNum = 1;
+    copy_b.nValue = kChunk;
+    copy_b.dValue = kCols;
+    copy_b.srcDValue = kCols;
+    copy_b.dstNzC0Stride = kChunk;
+    copy_b.dstNzNStride = 1;
+    LoadData2DParams load_a{};
+    load_a.repeatTimes = kSub / kTile;
+    load_a.srcStride = 1;
+    load_a.ifTranspose = false;
+    LoadData2DParams load_b{};
+    load_b.repeatTimes = kSub / kTile;
+    load_b.srcStride = 1;
+    load_b.ifTranspose = true;
+    const int64_t b_base = static_cast<int64_t>(weight_tile) * kHidden * kCols;
+    const int32_t rot = (weight_tile * 2) % 12;
+    auto ce_of = [&](int32_t kc) __aicore__ -> int32_t {
+        return (kc + rot) % 12;
+    };
+    auto co_of = [&](int32_t kc) __aicore__ -> int32_t {
+        return (11 - kc + rot) % 12;
+    };
+    auto be_slot = [&](int32_t kc) __aicore__ -> int32_t {
+        return (kc < 3) ? kc : ((kc >= 9) ? (kc - 6) : (6 + (kc & 1)));
+    };
+    auto bo_slot = [&](int32_t kc) __aicore__ -> int32_t {
+        return (kc < 3) ? (5 - kc) : ((kc >= 9) ? (11 - kc) : (8 + (kc & 1)));
+    };
+    {
+        const int32_t ce0 = ce_of(0);
+        const int32_t co0 = co_of(0);
+        DataCopy(a1[0], a_gm[static_cast<int64_t>(ce0) * kChunk], copy_a0);
+        DataCopy(a1[kA1Elems], a_gm[static_cast<int64_t>(co0) * kChunk], copy_a0);
+        DataCopy(a1[2 * kA1Elems], a_gm[static_cast<int64_t>(kTile) * kHidden + static_cast<int64_t>(ce0) * kChunk], copy_a1);
+        DataCopy(a1[3 * kA1Elems], a_gm[static_cast<int64_t>(kTile) * kHidden + static_cast<int64_t>(co0) * kChunk], copy_a1);
+        DataCopy(b1[0], b_gm[b_base + static_cast<int64_t>(ce0) * kChunk * kCols], copy_b);
+        DataCopy(b1[5 * kB1Elems], b_gm[b_base + static_cast<int64_t>(co0) * kChunk * kCols], copy_b);
+        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+    }
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID3);
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
+    for (int32_t kc = 0; kc < 12; ++kc) {
+        const int32_t bi = kc & 1;
+        const event_t mte_ev = bi ? EVENT_ID1 : EVENT_ID0;
+        const int32_t a_slot = bi * 4;
+        if (kc + 1 < 12) {
+            const int32_t nkc = kc + 1;
+            const int32_t nbi = nkc & 1;
+            const event_t nmte_ev = nbi ? EVENT_ID1 : EVENT_ID0;
+            const int32_t na_slot = nbi * 4;
+            if (nkc >= 2) {
+                WaitFlag<HardEvent::MTE1_MTE2>(nmte_ev);
+            }
+            const int32_t nce = ce_of(nkc);
+            const int32_t nco = co_of(nkc);
+            DataCopy(a1[na_slot * kA1Elems], a_gm[static_cast<int64_t>(nce) * kChunk], copy_a0);
+            DataCopy(a1[(na_slot + 1) * kA1Elems], a_gm[static_cast<int64_t>(nco) * kChunk], copy_a0);
+            DataCopy(a1[(na_slot + 2) * kA1Elems], a_gm[static_cast<int64_t>(kTile) * kHidden + static_cast<int64_t>(nce) * kChunk], copy_a1);
+            DataCopy(a1[(na_slot + 3) * kA1Elems], a_gm[static_cast<int64_t>(kTile) * kHidden + static_cast<int64_t>(nco) * kChunk], copy_a1);
+            if (nkc < 9) {
+                DataCopy(b1[be_slot(nkc) * kB1Elems], b_gm[b_base + static_cast<int64_t>(nce) * kChunk * kCols], copy_b);
+                DataCopy(b1[bo_slot(nkc) * kB1Elems], b_gm[b_base + static_cast<int64_t>(nco) * kChunk * kCols], copy_b);
+            }
+            SetFlag<HardEvent::MTE2_MTE1>(nmte_ev);
+        }
+        WaitFlag<HardEvent::MTE2_MTE1>(mte_ev);
+        const int32_t b_e = be_slot(kc) * kB1Elems;
+        const int32_t b_o = bo_slot(kc) * kB1Elems;
+        for (int32_t sub = 0; sub < 4; ++sub) {
+            const int32_t step = kc * 4 + sub;
+            const int32_t lbi = step & 1;
+            const event_t m_ev = lbi ? EVENT_ID4 : EVENT_ID3;
+            const int32_t sub_o = sub ^ 2;
+            WaitFlag<HardEvent::M_MTE1>(m_ev);
+            LoadData(a0[lbi], a1[a_slot * kA1Elems + sub * kL0Elems], load_a);
+            LoadData(a0[lbi][kL0Elems], a1[(a_slot + 1) * kA1Elems + sub_o * kL0Elems], load_a);
+            LoadData(a0[lbi][2 * kL0Elems], a1[(a_slot + 2) * kA1Elems + sub * kL0Elems], load_a);
+            LoadData(a0[lbi][3 * kL0Elems], a1[(a_slot + 3) * kA1Elems + sub_o * kL0Elems], load_a);
+            LoadData(b0[lbi], b1[b_e + sub * kL0Elems], load_b);
+            LoadData(b0[lbi][kL0Elems], b1[b_o + kChunk * kTile + sub_o * kL0Elems], load_b);
+            if (sub == 3) {
+                SetFlag<HardEvent::MTE1_MTE2>(mte_ev);
+            }
+            SetFlag<HardEvent::MTE1_M>(m_ev);
+            WaitFlag<HardEvent::MTE1_M>(m_ev);
+            MmadParams mad{};
+            mad.m = kTile;
+            mad.n = kTile;
+            mad.k = kSub;
+            mad.cmatrixInitVal = (step == 0);
+            mad.cmatrixSource = false;
+            Mmad(c_l0, a0[lbi], b0[lbi], mad);
+            Mmad(c_l0[kAccElems], a0[lbi][kL0Elems], b0[lbi][kL0Elems], mad);
+            Mmad(c_l0[2 * kAccElems], a0[lbi][2 * kL0Elems], b0[lbi], mad);
+            Mmad(c_l0[3 * kAccElems], a0[lbi][3 * kL0Elems], b0[lbi][kL0Elems], mad);
+            if (step == 47) {
+                PipeBarrier<PIPE_M>();
+            }
+            SetFlag<HardEvent::M_MTE1>(m_ev);
+        }
+    }
+    WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::M_MTE1>(EVENT_ID3);
+    WaitFlag<HardEvent::M_MTE1>(EVENT_ID4);
+    SetFlag<HardEvent::M_FIX>(EVENT_ID0);
+    WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+    FixpipeParamsV220 store0{};
+    store0.nSize = kTile;
+    store0.mSize = kTile;
+    store0.srcStride = kTile;
+    store0.dstStride = kTile;
+    store0.ndNum = 1;
+    store0.quantPre = QuantMode_t::NoQuant;
+    FixpipeParamsV220 store1 = store0;
+    store1.mSize = r1_valid;
+    const int64_t out0 = static_cast<int64_t>(2 * weight_tile) * c.capacity * kTile;
+    const int64_t out1 = static_cast<int64_t>(2 * weight_tile + 1) * c.capacity * kTile;
+    Fixpipe(c_gm[out0], c_l0, store0);
+    Fixpipe(c_gm[out1], c_l0[kAccElems], store0);
+    Fixpipe(c_gm[out0 + static_cast<int64_t>(kTile) * kTile], c_l0[2 * kAccElems], store1);
+    Fixpipe(c_gm[out1 + static_cast<int64_t>(kTile) * kTile], c_l0[3 * kAccElems], store1);
+    SetFlag<HardEvent::FIX_M>(EVENT_ID0);
+    WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
+}
+#endif
+
 struct VectorWorkspace {
     TBuf<TPosition::VECCALC> narrow_b, half_b, codes_b;
     TBuf<TPosition::VECCALC> value_b, work_b, other_b, weight_b, beta_b;
@@ -1351,8 +1525,16 @@ __aicore__ inline void Forward(TPipe& pipe, const Config& c,
         if (kshift && c.blocks >= 24) {
             const int32_t idx = GetBlockIdx();
 #if defined(K112192_DIRECT_IDX_Q14) && defined(K11040_F0_NZ) && !defined(L78_EXACT_INDEXER)
+#ifdef L78_W24_FRONT_K32D
+            const bool use_k32 = (c.rows > 1 && c.rows <= 32 && c.capacity >= 16);
+#else
             const bool use_k32 = (c.rows > 1 && c.rows <= 16 && c.capacity >= 16);
+#endif
+#ifdef L78_W24_FRONT_Q16
+            const int32_t kQWorkers = use_k32 ? 19 : ((c.rows > 16) ? 16 : 14);
+#else
             const int32_t kQWorkers = use_k32 ? 19 : 14;
+#endif
 #else
             const bool use_k32 = false;
             constexpr int32_t kQWorkers = 14;
@@ -1375,6 +1557,13 @@ __aicore__ inline void Forward(TPipe& pipe, const Config& c,
                         q_end = q_start + 1;
                         q_step = 1;
                     }
+#ifdef L78_W24_FRONT_Q16
+                } else if (kQWorkers == 16 && idx < 16) {
+                    run_q = true;
+                    q_start = (idx >= 8) ? (idx - 8) : (8 + idx);
+                    q_end = q_start + 1;
+                    q_step = 1;
+#endif
                 } else if (idx < 14) {
                     run_q = true;
                     if (idx >= 8) {
@@ -1589,11 +1778,24 @@ __aicore__ inline void Forward(TPipe& pipe, const Config& c,
                 }
             } else if (idx < 24) {
                 if (use_k32) {
+#ifdef L78_W24_FRONT_K32D
+                    if (c.rows > 16) {
+                        ProjectKeyKShift32Dual(pipe, c, args.hidden, args.key_weight,
+                            args.scratch + c.key_acc, idx - kQWorkers);
+                    } else
+#endif
                     ProjectKeyKShift32(pipe, c, args.hidden, args.key_weight,
                         args.scratch + c.key_acc, idx - kQWorkers);
                 } else {
+#ifdef L78_W24_FRONT_Q16
+                    for (int32_t kt = idx - kQWorkers; kt < 10; kt += (24 - kQWorkers)) {
+                        ProjectKeyKShift(pipe, c, args.hidden, args.key_weight,
+                            args.scratch + c.key_acc, kt, 0, c.rows > 16);
+                    }
+#else
                     ProjectKeyKShift(pipe, c, args.hidden, args.key_weight,
                         args.scratch + c.key_acc, idx - kQWorkers, 0, c.rows > 16);
+#endif
                 }
             }
         } else if (kshift) {
