@@ -708,20 +708,21 @@ def test_a3_container_8_15_logical_devices_prestage_and_shmem_helper(
 
 
 def test_warm_worker_default_cfg_matches_end2end() -> None:
-    cfg = default_worker_cfg()
-    assert cfg["b_scheds"] == [
+    cfg8 = default_worker_cfg(8)
+    assert cfg8["b_scheds"] == [
         [4, 4, 4, 4, 4, 2, 2],
         [4, 4, 4, 4, 2, 2, 2, 2, 1, 1],
         [4, 4, 4, 4, 2, 2, 2, 2, 1, 1],
     ]
-    assert cfg["narrow_topk"] is True
-    assert cfg["min_w_act"] == 10
-    assert cfg["t_base_ms"] == 41.5
-    assert cfg["c_w_ms"] == 0.68
-    assert cfg["p_stop"] == 0.0
-    assert cfg["min_stop_step"] == 2
+    assert cfg8["narrow_topk"] is True
+    assert cfg8["min_w_act"] == 10
+    assert cfg8["t_base_ms"] == 41.5
+    assert cfg8["c_w_ms"] == 0.68
+    assert cfg8["p_stop"] == 0.0
+    assert cfg8["min_stop_step"] == 2
 
-    cfg16 = default_worker_cfg(16)
+    cfg16 = default_worker_cfg()
+    assert cfg16 == default_worker_cfg(16)
     assert cfg16["b_scheds"] == [
         [4, 4, 2, 2, 2, 2] + [1] * 10,
         [4, 4, 4, 2, 2, 2, 2] + [1] * 11,

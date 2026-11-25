@@ -92,7 +92,7 @@ def test_calibrated_l78_zero_init_and_folding_parity():
             "m_head_f32": model.head_matrix_f32(),
             "shards": shards,
         }
-        tp_wt = TpCalibratedL78Weights(blob, 0, torch.device("cpu"))
+        tp_wt = TpCalibratedL78Weights(blob, 0, torch.device("cpu"), world_size=8)
         assert tp_wt.cal_w_uv_packed.shape == (16, 512, 128)
         assert tp_wt.cal_router_w_packed.shape == (128, 32)
         ref_rt_packed = rt0.reshape(128, 16, 2).permute(1, 0, 2).contiguous().view(128, 32)
@@ -212,7 +212,7 @@ def test_calibrated_l78_v3_folding_and_p2_controls():
         "m_head_f32": torch.eye(h, dtype=torch.float32),
         "shards": shards,
     }
-    wt = TpCalibratedL78Weights(blob, 0, torch.device("cpu"))
+    wt = TpCalibratedL78Weights(blob, 0, torch.device("cpu"), world_size=8)
     assert wt.version == 3 and wt.max_d == 11
     assert abs(wt.beta_margin - 0.08) < 1e-6 and abs(wt.beta_depth - 0.04) < 1e-6
     assert wt.logit_norm_seed0 is not None and wt.logit_norm_seed0.shape == (h,)

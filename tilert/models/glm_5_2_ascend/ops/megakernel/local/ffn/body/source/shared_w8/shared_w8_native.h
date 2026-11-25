@@ -72,12 +72,22 @@ using Product = MatmulType<TPosition::GM, CubeFormat::ND, int32_t>;
 __aicore__ constexpr ::MatmulApiStaticTiling MakeSharedGateTiling16()
 {
     ::MatmulApiStaticTiling v{};
+#if defined(K11150_SHARED_W8_NZ) || (WORLD_SIZE == 8)
     v.M = 16; v.N = 128; v.Ka = 1024; v.Kb = 1024;
     v.singleCoreM = 16; v.singleCoreN = 128; v.singleCoreK = 1024;
     v.baseM = 16; v.baseN = 128; v.baseK = 256;
     v.depthA1 = 4; v.depthB1 = 4; v.stepM = 1; v.stepN = 1;
     v.stepKa = 4; v.stepKb = 4; v.iterateOrder = 0;
     v.shareL1Size = 147456; v.shareL0CSize = 8192; v.shareUbSize = 0;
+#else
+    constexpr int gate_tile = static_cast<int>(kGateTile);
+    v.M = 16; v.N = gate_tile; v.Ka = 1024; v.Kb = 1024;
+    v.singleCoreM = 16; v.singleCoreN = gate_tile; v.singleCoreK = 1024;
+    v.baseM = 16; v.baseN = gate_tile; v.baseK = 256;
+    v.depthA1 = 4; v.depthB1 = 4; v.stepM = 1; v.stepN = 1;
+    v.stepKa = 4; v.stepKb = 4; v.iterateOrder = 0;
+    v.shareL1Size = 147456; v.shareL0CSize = 16 * gate_tile * 4; v.shareUbSize = 0;
+#endif
     v.dbL0A = 2; v.dbL0B = 2; v.dbL0C = 1;
     v.cfg = ::CFG_NORM;
     return v;
@@ -86,11 +96,22 @@ __aicore__ constexpr ::MatmulApiStaticTiling MakeSharedGateTiling16()
 __aicore__ constexpr ::MatmulApiStaticTiling MakeSharedDownTiling16()
 {
     ::MatmulApiStaticTiling v{};
+#if defined(K11150_SHARED_W8_NZ) || (WORLD_SIZE == 8)
     v.M = 16; v.N = 256; v.Ka = 256; v.Kb = 256;
     v.singleCoreM = 16; v.singleCoreN = 256; v.singleCoreK = 256;
     v.baseM = 16; v.baseN = 256; v.baseK = 128;
     v.depthA1 = 2; v.depthB1 = 2; v.stepM = 1; v.stepN = 1;
     v.stepKa = 2; v.stepKb = 2; v.iterateOrder = 0;
+#else
+    constexpr int inter = static_cast<int>(kIntermediate);
+    constexpr int base_k = inter < 128 ? inter : 128;
+    constexpr int depth = inter / base_k;
+    v.M = 16; v.N = 256; v.Ka = inter; v.Kb = inter;
+    v.singleCoreM = 16; v.singleCoreN = 256; v.singleCoreK = inter;
+    v.baseM = 16; v.baseN = 256; v.baseK = base_k;
+    v.depthA1 = depth; v.depthB1 = depth; v.stepM = 1; v.stepN = 1;
+    v.stepKa = depth; v.stepKb = depth; v.iterateOrder = 0;
+#endif
     v.shareL1Size = 69632; v.shareL0CSize = 16384; v.shareUbSize = 0;
     v.dbL0A = 2; v.dbL0B = 2; v.dbL0C = 1;
     v.cfg = ::CFG_NORM;
@@ -100,8 +121,14 @@ __aicore__ constexpr ::MatmulApiStaticTiling MakeSharedDownTiling16()
 __aicore__ constexpr ::MatmulApiStaticTiling MakeSharedGateTiling32()
 {
     ::MatmulApiStaticTiling v = MakeSharedGateTiling16();
+#if defined(K11150_SHARED_W8_NZ) || (WORLD_SIZE == 8)
     v.M = 32; v.singleCoreM = 32; v.baseM = 32;
     v.shareL1Size = 163840; v.shareL0CSize = 16384;
+#else
+    constexpr int gate_tile = static_cast<int>(kGateTile);
+    v.M = 32; v.singleCoreM = 32; v.baseM = 32;
+    v.shareL1Size = 163840; v.shareL0CSize = 32 * gate_tile * 4;
+#endif
     return v;
 }
 

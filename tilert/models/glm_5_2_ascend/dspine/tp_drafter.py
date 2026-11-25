@@ -299,7 +299,7 @@ def _load_ops_cdll(so_path: Path, rank: int) -> ctypes.CDLL:
 
 
 def load_dspine_ops(
-    rank: int, out_dir: str | Path | None = None, world_size: int = 8
+    rank: int, out_dir: str | Path | None = None, world_size: int = 16
 ) -> tuple[Path, ctypes.CDLL]:
     import torch
 
@@ -307,10 +307,7 @@ def load_dspine_ops(
     so_path = out / "tilert_dspine_ops.so"
     if not so_path.exists():
         if rank == 0:
-            if int(world_size) == 8:
-                build_dspine_ops(out)
-            else:
-                build_dspine_ops(out, world_size=int(world_size))
+            build_dspine_ops(out, world_size=int(world_size))
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
     return so_path, _load_ops_cdll(so_path, rank)
@@ -921,15 +918,12 @@ class CalibratedL78V3Runner:
         if need_ver in klibs_by_ver and getattr(self.wt, "_p2_klib_tag", None) == tag:
             klibs_by_ver[need_ver][1](0)
             return klibs_by_ver
-        ws = int(getattr(self, "world_size", 8))
+        ws = int(getattr(self, "world_size", 16))
         dist_ready = torch_dist_ready()
         if self.rank == 0 or not dist_ready:
-            if ws == 8:
-                so_19, _ = build_draft_l78_k110419(out_dir=self.l78_build_dir, k_sfa=self.k_sfa)
-            else:
-                so_19, _ = build_draft_l78_k110419(
-                    out_dir=self.l78_build_dir, k_sfa=self.k_sfa, world_size=ws
-                )
+            so_19, _ = build_draft_l78_k110419(
+                out_dir=self.l78_build_dir, k_sfa=self.k_sfa, world_size=ws
+            )
             out_dir = so_19.parent
             src_so = out_dir / f"chain_K{need_ver}.so"
             sha = hashlib.sha256(src_so.read_bytes()).hexdigest()[:10]
@@ -1088,20 +1082,21 @@ class CalibratedL78V3Runner:
             ws.slot_i64 = empty((m_rows,), torch.int64)
             ws.slot_i64.copy_(torch.arange(9250, 9250 + m_rows, dtype=torch.int64, device=dev))
             ws.kv_len = torch.zeros((1,), dtype=torch.int32, device=dev)
+            prep_lib = self.l78_win.library
             if not indexed:
                 ws.scratch, ws.tiling, blocks, ws.sync = (
-                    torch.ops.tilert.shared_full_attention_prepare(
+                    prep_lib.prepare_full_attention(
                         ws.norm_outputs[3], pages, table_pages, 24
                     )
                 )
             else:
                 ws.scratch, ws.tiling, _, blocks, ws.sync = (
-                    torch.ops.tilert.indexed_attention_prepare(
+                    prep_lib.prepare_indexed_attention(
                         ws.norm_outputs[3], pages, table_pages, pages, table_pages, False, 24
                     )
                 )
             ws.partial = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
-            ws.bridge, ws.body, sync_f = self.ffn_ops.prepare(ws.partial, 24, 1)
+            ws.bridge, ws.body, sync_f = prep_lib.prepare_ffn(ws.partial, 24, 1)
             if blocks != 24 or ws.sync != sync_f:
                 raise RuntimeError("Draft entry FFN workspace mismatch")
             ws.attention_sum = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
@@ -1164,7 +1159,7 @@ class CalibratedL78V3Runner:
                 else self.draft_indices_buf[: ws.m].view(ws.m, 1, 2048)
             )
             em.local = LocalRecords(
-                self.metadata_lib,
+                self.l78_win.library,
                 *groups,
                 shared_topk,
                 dims,
@@ -1287,13 +1282,14 @@ class CalibratedL78V3Runner:
                         if kv_len_t is not None
                         else torch.zeros((1,), dtype=torch.int32, device=dev)
                     )
+                    prep_lib = self.l78_win.library
                     ws.scratch, ws.tiling, blocks, ws.sync = (
-                        torch.ops.tilert.shared_full_attention_prepare(
+                        prep_lib.prepare_full_attention(
                             ws.norm_outputs[3], pages, table_pages, 24
                         )
                     )
                     ws.partial = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
-                    ws.bridge, ws.body, sync_f = self.ffn_ops.prepare(ws.partial, 24, 1)
+                    ws.bridge, ws.body, sync_f = prep_lib.prepare_ffn(ws.partial, 24, 1)
                     if blocks != 24 or ws.sync != sync_f:
                         raise RuntimeError("L79 draft entry FFN workspace mismatch")
                     ws.attention_sum = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
@@ -1326,7 +1322,7 @@ class CalibratedL78V3Runner:
                     list(dw.shared),
                 )
                 em.local = LocalRecords(
-                    self.metadata_lib,
+                    self.l78_win.library,
                     *groups,
                     shared_topk,
                     dims,

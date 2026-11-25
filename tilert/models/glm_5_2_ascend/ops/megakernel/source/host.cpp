@@ -15,6 +15,8 @@
 #include "acl/acl.h"
 #include "shmem.h"
 
+extern "C" int32_t rtGetC2cCtrlAddr(uint64_t* address, uint32_t* length);
+
 namespace {
 
 thread_local std::string last_error;
@@ -192,6 +194,72 @@ extern "C" size_t layer_tp_tree_record_bytes(int record)
         case 3: return sizeof(layer_tp_tree_chain::ChainStep);
         default: return 0;
     }
+}
+
+extern "C" int layer_tp_tree_prepare_info(
+    int device,
+    int64_t rows,
+    int64_t pages,
+    int64_t table_pages,
+    int64_t index_pages,
+    int64_t index_table_pages,
+    bool quantized,
+    bool query_scale_bf16,
+    int64_t blocks,
+    uint64_t* out_sync_base,
+    uint64_t* out_bytes)
+{
+    if (out_sync_base == nullptr || out_bytes == nullptr || rows <= 0 || pages < 0 ||
+        table_pages < 0 || index_pages < 0 || index_table_pages < 0 || blocks <= 0) {
+        return -1;
+    }
+    if (!ffn_bridge::ValidGeometry(static_cast<uint32_t>(rows), static_cast<uint32_t>(blocks))) {
+        return -1;
+    }
+    if (aclrtSetDevice(device) != 0) {
+        return -1;
+    }
+    int64_t cubes = 0;
+    int64_t vectors = 0;
+    if (aclrtGetDeviceInfo(
+            static_cast<uint32_t>(device), ACL_DEV_ATTR_AICORE_CORE_NUM, &cubes) != 0 ||
+        aclrtGetDeviceInfo(
+            static_cast<uint32_t>(device), ACL_DEV_ATTR_VECTOR_CORE_NUM, &vectors) != 0) {
+        return -1;
+    }
+    const int64_t max_blocks = cubes < (vectors / 2) ? cubes : (vectors / 2);
+    if (blocks > max_blocks) {
+        return -1;
+    }
+    uint64_t sync_base = 0;
+    uint32_t sync_len = 0;
+    if (rtGetC2cCtrlAddr(&sync_base, &sync_len) != 0) {
+        return -1;
+    }
+    const auto main = whole_layer_attention::MakeConfig(
+        static_cast<uint32_t>(rows),
+        static_cast<uint32_t>(pages),
+        static_cast<uint32_t>(table_pages),
+        static_cast<uint32_t>(blocks),
+        1.0F,
+        1e-5F,
+        1e-5F);
+    const auto indexed = whole_layer_indexed::MakeConfig(
+        main,
+        static_cast<uint32_t>(index_pages),
+        static_cast<uint32_t>(index_table_pages),
+        quantized,
+        query_scale_bf16);
+    const auto full = whole_layer_attention::MakeFullConfig(main);
+    const auto capacity = routed_int4::pipeline::Capacity(static_cast<uint32_t>(rows));
+    const auto shared = shared_w8::MakeLayout(capacity);
+    *out_sync_base = sync_base;
+    out_bytes[0] = indexed.bytes;
+    out_bytes[1] = whole_layer_indexed::kTilingBytes;
+    out_bytes[2] = full.bytes;
+    out_bytes[3] = mla_tail::kTilingBytes;
+    out_bytes[4] = shared.system;
+    return 0;
 }
 
 extern "C" int layer_tp_tree_initialize(int device, int rank, int ranks,

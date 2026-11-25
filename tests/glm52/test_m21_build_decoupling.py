@@ -255,7 +255,7 @@ def test_tp_drafter_ensure_l78_klibs_single_variant_binding(
                 setattr(self, f"layer_tp_tree_shared_launch_K{ver}", lambda *_a: 0)
                 setattr(self, f"layer_tp_tree_kv_commit_launch_K{ver}", lambda *_a: 0)
 
-    def fake_build(src_dir=None, out_dir=None, k_sfa=None, variants=None):
+    def fake_build(src_dir=None, out_dir=None, k_sfa=None, variants=None, world_size=16):
         ver = cal.L78_VARIANT_SPECS[k_sfa][0]
         target = Path(out_dir) / f"chain_K{ver}.so"
         target.write_bytes(f"lib-{ver}".encode("utf-8"))
@@ -785,9 +785,9 @@ def test_prepare_whole_layer_json_prof_isolation(
     assert l78_dir == default_dir / "prof" / "dspine_l78"
     assert (build_dir / "whole_layer.ready").exists()
     assert not (default_dir / "chain.so").exists()
-    assert json.loads(wl_json.read_text(encoding="utf-8"))["tree"] == str(
-        default_dir / "prof" / "chain.so"
-    )
+    assert json.loads(wl_json.read_text(encoding="utf-8")) == {
+        "tree": str(default_dir / "prof" / "chain.so")
+    }
 
 
 def test_m21_build_decoupling_python_hygiene() -> None:
@@ -943,3 +943,68 @@ def test_run_m2_case01_emits_valid_m2_report_schema(
     )
     assert verified["milestone"] == "M2"
     assert verified["median_tpot_ms"] < 6.0
+
+
+def test_tp16_chain_only_decoupling_and_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from tilert.models.glm_5_2_ascend import abi, config
+    import tilert.models.glm_5_2_ascend.ops.build_megakernel as bm
+    import tilert.models.glm_5_2_ascend.dspine.calibrated_l78 as cal
+
+    assert (config.WORLD_SIZE, config.EP_SIZE, config.LOCAL_EXPERTS) == (16, 16, 16)
+    monkeypatch.delenv("TILERT_BUILD_DIR", raising=False)
+    assert bm.default_build_dir().name == "megakernel_tp16_ep16"
+    assert bm.DEFAULT_OUT.name == "megakernel_tp16_ep16"
+
+    flags16 = bm._r4_flags()
+    assert flags16 == bm._r4_flags(16)
+    assert "-DK112194_PROLOG_CUBE_BAL=1" in flags16
+    assert "-DK112130_SPLIT_HEADS_4_4=1" in flags16
+    assert "-DK112612_OVERLAP_SH_P4=1" not in flags16
+    assert "-DK112612_NO_FLAG9=1" not in flags16
+    topo16 = bm._topology_flags()
+    assert "-DATTENTION_HEADS=4" in topo16
+    assert "-DWORLD_SIZE=16" in topo16
+    assert "-DROUTED_LOCAL_EXPERTS=16" in topo16
+    assert bm.effective_source_digest() == bm.effective_source_digest(world_size=16)
+
+    cal_cfg = cal.CalibratedL78Config()
+    assert (cal_cfg.num_local_heads, cal_cfg.eh_local_rows, cal_cfg.rot_local_cols) == (4, 768, 384)
+    assert "-DK112194_PROLOG_CUBE_BAL=1" in cal._l78_defs_for_world()
+    assert "-DWORLD_SIZE=16" in cal._l78_defs_for_world()
+
+    chain_so = tmp_path / "chain.so"
+    chain_so.write_bytes(b"fake-chain-elf")
+    flags_full = [f"-DKERNEL_VER={112830}", *topo16, *flags16]
+    manifest = {
+        "sha256": hashlib.sha256(chain_so.read_bytes()).hexdigest(),
+        "effective_source_sha256": bm.effective_source_digest(flags_full),
+        "flags": flags_full,
+        "enable_kernel_prof": False,
+    }
+    (tmp_path / "chain.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    wl_json = tmp_path / "whole_layer.json"
+    wl_json.write_text(json.dumps({"tree": "chain.so"}), encoding="utf-8")
+    libs = abi.Libraries.from_json(wl_json)
+    assert libs.tree == chain_so.resolve()
+    assert libs.indexed is None and libs.shared is None
+    assert libs.ffn is None and libs.metadata is None
+    assert libs.paths() == (chain_so.resolve(),)
+    libs.verify()
+    assert libs.tree_flags() == tuple(manifest["flags"])
+
+    no_man = tmp_path / "nom_dir"
+    no_man.mkdir()
+    (no_man / "chain.so").write_bytes(b"nom")
+    (no_man / "whole_layer.json").write_text(json.dumps({"tree": "chain.so"}), encoding="utf-8")
+    assert abi.Libraries.from_json(no_man / "whole_layer.json").tree_flags() == bm._r4_flags(16)
+
+    end2end_path = REPO_ROOT / "tilert/models/glm_5_2_ascend/end2end.py"
+    end2end_src = end2end_path.read_text(encoding="utf-8")
+    assert "torch.ops.load_library" not in end2end_src
+    assert "MetadataLibrary" not in end2end_src
+    assert "shared_full_attention_prepare" not in end2end_src
+    assert "indexed_attention_prepare" not in end2end_src

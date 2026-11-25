@@ -399,12 +399,13 @@ def du_timeout_for_item(item: str) -> int:
 
 
 def build_whole_layer_base_json(run_id: str, world_size: int = WORLD_SIZE) -> str:
-    _validate_world_size(world_size)
+    ws = _validate_world_size(world_size)
     clean_id = validate_run_id(run_id)
-    payload = {
-        **DEFAULT_WHOLE_LAYER_BASE,
-        "tree": f"/dev/shm/{clean_id}/builds/chain.so",
-    }
+    tree_path = f"/dev/shm/{clean_id}/builds/chain.so"
+    if ws == 16:
+        payload = {"tree": tree_path}
+    else:
+        payload = {**DEFAULT_WHOLE_LAYER_BASE, "tree": tree_path}
     return json.dumps(payload, indent=2) + "\n"
 
 

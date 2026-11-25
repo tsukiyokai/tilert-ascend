@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #ifndef ROUTED_LOCAL_EXPERTS
-#define ROUTED_LOCAL_EXPERTS 32
+#define ROUTED_LOCAL_EXPERTS 16
 #endif
 
 namespace routed_int4 {

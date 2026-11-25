@@ -1,6 +1,6 @@
 # GLM-5.2 Ascend (`tilert.models.glm_5_2_ascend`)
 
-Standalone Ascend A3 TP8/EP8 MTP speculative-decode runtime for GLM-5.2 (`DecodeEngine` / `Glm52AscendShowHands`) with zero `vllm` dependencies.
+Standalone Ascend A3 TP16/EP16 MTP speculative-decode runtime for GLM-5.2 (`DecodeEngine` / `Glm52AscendShowHands`) with zero `vllm` dependencies.
 
 ## Architecture (`end2end.py` + `dspine/`)
 
@@ -9,7 +9,7 @@ Standalone Ascend A3 TP8/EP8 MTP speculative-decode runtime for GLM-5.2 (`Decode
 - `spec.py`: `MtpState`, `MtpRoundExecutor`, `accepted_path`, and `accepted_tokens`.
 - `dspine/`: Calibrated L78 drafter (`calibrated_l78.py`), `aclmdlRI`/NPU-Graph TP drafter (`tp_drafter.py`), and custom C++/AscendC dspine ops (`build_dspine_ops.py`).
 - `end2end.py`: Standalone `Glm52AscendShowHands` (`DecodeEngine`) orchestrating single-graph `G_round(W)` capture and `in_flight=2` host overlap (`ShowHandsLoop`) across target layers `L0-77` (`ChainKernel`) and L78 speculative drafting (`CalibratedL78V3Runner`).
-- `ops/`: Megakernel, indexer (`cann_arch22_scoring_contract`), rmsnorm, rope, sfa, mla, moe, and ep8 collectives.
+- `ops/`: Megakernel, indexer (`cann_arch22_scoring_contract`), rmsnorm, rope, sfa, mla, moe, and ep16 collectives.
 - `reference.py`: Numerical reference utilities.
 
 ## Usage
@@ -24,7 +24,7 @@ cfg = RuntimeConfig(
     cal_l78_path=Path("/path/to/cal_l78_v3_hybrid_best.pt"),
     whole_layer_json=Path("/path/to/build/whole_layer.json"),
     rank=0,
-    world_size=8,
+    world_size=16,
 )
 engine = Glm52AscendShowHands(
     cfg=cfg,

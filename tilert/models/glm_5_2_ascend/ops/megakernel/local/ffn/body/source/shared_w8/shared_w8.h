@@ -8,7 +8,7 @@
 #endif
 
 #ifndef WORLD_SIZE
-#define WORLD_SIZE 8
+#define WORLD_SIZE 16
 #endif
 
 namespace shared_w8 {

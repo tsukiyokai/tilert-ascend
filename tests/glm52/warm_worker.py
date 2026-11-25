@@ -49,7 +49,7 @@ DSPINE_HOT_FILES: tuple[str, ...] = (
 L78_VER_BY_KSFA: dict[int, int] = {2048: 110415, 1024: 110419, 512: 110420}
 
 
-def default_worker_cfg(world_size: int = 8) -> dict[str, Any]:
+def default_worker_cfg(world_size: int = 16) -> dict[str, Any]:
     if int(world_size) == 16:
         return {
             "b_scheds": [
@@ -278,7 +278,7 @@ def _read_log_tail(log_path: Path, max_lines: int = 40) -> str:
     return "\n".join(lines[-max_lines:])
 
 
-def aggregate_epoch_ranks(job_dir: Path, epoch: int, world_size: int = 8) -> dict[str, Any]:
+def aggregate_epoch_ranks(job_dir: Path, epoch: int, world_size: int = 16) -> dict[str, Any]:
     reports: list[dict[str, Any]] = []
     failed_ranks: list[int] = []
     errors: dict[str, str] = {}
@@ -575,36 +575,22 @@ def _run_worker(args: argparse.Namespace) -> int:
                         dops_mod = importlib.reload(dops_mod)
                         cal_mod = importlib.reload(cal_mod)
                         with ThreadPoolExecutor(max_workers=3) as pool:
-                            if world_size == 8:
-                                f_chain = pool.submit(
-                                    bm_mod.build_chain,
-                                    out_dir=build_dir,
-                                    union_sfa=req_union,
-                                    enable_kernel_prof=enable_kernel_prof,
-                                )
-                                f_ops = pool.submit(dops_mod.build_dspine_ops, ops_dir)
-                                f_l78 = pool.submit(
-                                    cal_mod.build_draft_l78_k110419,
-                                    out_dir=l78_dir,
-                                    k_sfa=req_k_sfa,
-                                )
-                            else:
-                                f_chain = pool.submit(
-                                    bm_mod.build_chain,
-                                    out_dir=build_dir,
-                                    union_sfa=req_union,
-                                    enable_kernel_prof=enable_kernel_prof,
-                                    world_size=world_size,
-                                )
-                                f_ops = pool.submit(
-                                    dops_mod.build_dspine_ops, ops_dir, world_size=world_size
-                                )
-                                f_l78 = pool.submit(
-                                    cal_mod.build_draft_l78_k110419,
-                                    out_dir=l78_dir,
-                                    k_sfa=req_k_sfa,
-                                    world_size=world_size,
-                                )
+                            f_chain = pool.submit(
+                                bm_mod.build_chain,
+                                out_dir=build_dir,
+                                union_sfa=req_union,
+                                enable_kernel_prof=enable_kernel_prof,
+                                world_size=world_size,
+                            )
+                            f_ops = pool.submit(
+                                dops_mod.build_dspine_ops, ops_dir, world_size=world_size
+                            )
+                            f_l78 = pool.submit(
+                                cal_mod.build_draft_l78_k110419,
+                                out_dir=l78_dir,
+                                k_sfa=req_k_sfa,
+                                world_size=world_size,
+                            )
                             f_chain.result()
                             f_ops.result()
                             f_l78.result()

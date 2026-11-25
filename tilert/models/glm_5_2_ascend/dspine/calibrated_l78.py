@@ -221,13 +221,13 @@ def select_optimal_w_act(
 class CalibratedL78Config:
     hidden_size: int = 6144
     q_lora_rank: int = 2048
-    num_local_heads: int = 8
+    num_local_heads: int = 4
     qk_nope_dim: int = 192
     kv_lora_rank: int = 512
     v_head_dim: int = 256
     num_experts: int = 256
-    eh_local_rows: int = 1536
-    rot_local_cols: int = 768
+    eh_local_rows: int = 768
+    rot_local_cols: int = 384
     max_steps: int = 8
     rot_rank: int = 256
     eh_rank: int = 256
@@ -358,7 +358,7 @@ class TpCalibratedL78Weights:
         rank: int,
         dev: torch.device,
         ops_so_path: str | Path | None = None,
-        world_size: int = 8,
+        world_size: int = 16,
     ):
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -376,10 +376,7 @@ class TpCalibratedL78Weights:
             so_p = Path(ops_so_path)
             if not so_p.exists():
                 if self.rank == 0:
-                    if self.world_size == 8:
-                        build_dspine_ops(so_p.parent)
-                    else:
-                        build_dspine_ops(so_p.parent, world_size=self.world_size)
+                    build_dspine_ops(so_p.parent, world_size=self.world_size)
                 if torch.distributed.is_initialized():
                     torch.distributed.barrier()
             self.ops = _load_ops_cdll(so_p, self.rank)
@@ -711,7 +708,7 @@ class TpCalibratedL78Weights:
         rank: int,
         dev: torch.device,
         ops_so_path: str | Path | None = None,
-        world_size: int = 8,
+        world_size: int = 16,
     ):
         blob = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
         return cls(blob, rank, dev, ops_so_path=ops_so_path, world_size=world_size)
@@ -2666,7 +2663,7 @@ L78_BASE_DEFS: tuple[str, ...] = (
     "-DQUERY_GROUPS_NARROW=1",
     "-DBF16_QUERY12_GROUPS=1",
     "-DGU_WIDE=1",
-    "-DATTENTION_HEADS=8",
+    "-DATTENTION_HEADS=4",
     "-DFFN_OP_NS=tilert_ffn_original_shared_gu_static",
     "-DROUTED_ROW_BALANCED=1",
     "-DROUTED_SHARED_PIPELINE=1",
@@ -2764,7 +2761,7 @@ def _l78_effective_source_digest(src: Path, defs: Sequence[str]) -> str:
     )
 
 
-def _l78_source_digest(src: Path, world_size: int = 8) -> str:
+def _l78_source_digest(src: Path, world_size: int = 16) -> str:
     return _l78_effective_source_digest(src, _l78_defs_for_world(world_size))
 
 
@@ -2796,7 +2793,7 @@ def _resolve_l78_ksfa(
     return (2048, 1024, 512)
 
 
-def _l78_defs_for_world(world_size: int = 8) -> tuple[str, ...]:
+def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
     ws = int(world_size)
     if ws not in (8, 16):
         raise ValueError(f"Unsupported world_size={world_size!r}; expected 8 or 16")
@@ -2843,7 +2840,7 @@ def _l78_variant_digest(
     src_or_digest: str | Path,
     ver: int,
     k_val: int,
-    world_size: int = 8,
+    world_size: int = 16,
 ) -> str:
     if isinstance(src_or_digest, Path):
         defs = (
@@ -2982,7 +2979,7 @@ def _render_l78_build_script(
     cann: Path,
     site: Path,
     target_ks: tuple[int, ...],
-    world_size: int = 8,
+    world_size: int = 16,
 ) -> str:
     asc_subdirs = (
         "asc", "asc/include", "asc/include/adv_api", "asc/include/basic_api",
@@ -3066,6 +3063,7 @@ compile_variant() {{
         -Dlayer_tp_tree_set_seed_args_ptr=layer_tp_tree_set_seed_args_ptr_K$ver
         -Dlayer_tp_tree_set_peer_weights_ptr=layer_tp_tree_set_peer_weights_ptr_K$ver
         -Dlayer_tp_tree_prepare_records=layer_tp_tree_prepare_records_K$ver
+        -Dlayer_tp_tree_prepare_info=layer_tp_tree_prepare_info_K$ver
         "$@"
     )
     "$cann/bin/bisheng" -xcce --npu-arch=dav-2201 -std=c++17 -O2 -w \\
@@ -3095,7 +3093,7 @@ def build_draft_l78_k110419(
     out_dir: str | Path | None = None,
     k_sfa: int | None = None,
     variants: tuple[int, ...] | list[int] | None = None,
-    world_size: int = 8,
+    world_size: int = 16,
 ) -> tuple[Path, Path]:
     ws = int(world_size)
     src = _default_l78_src_dir() if src_dir is None else Path(src_dir)

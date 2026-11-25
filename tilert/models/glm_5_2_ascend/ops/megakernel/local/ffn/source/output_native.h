@@ -168,9 +168,9 @@ __aicore__ inline void TokenOutputs(
             return;
         }
 #ifdef K11220_RS768_PUSH
-        const bool use_rs768_tok = true;
+        const bool use_rs768_tok = (comm_ranks == 8);
 #else
-        const bool use_rs768_tok = (tokens > 16);
+        const bool use_rs768_tok = (comm_ranks == 8) && (tokens > 16);
 #endif
         uint32_t owner_peer = 0U;
         int64_t sub_col = 0;

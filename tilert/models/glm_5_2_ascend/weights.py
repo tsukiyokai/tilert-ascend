@@ -26,7 +26,6 @@ from .config import (
 if TYPE_CHECKING:
     import torch
 
-HEADS = 8
 LATENT = 512
 VALUE = 256
 HIDDEN = HIDDEN_SIZE
@@ -325,7 +324,7 @@ def _pack_dense_mlp_weights(
     s_gu: torch.Tensor,
     w_dn: torch.Tensor,
     s_dn: torch.Tensor,
-    world_size: int = 8,
+    world_size: int = 16,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     import torch
 
@@ -361,7 +360,7 @@ def _pack_dense_mlp_weights(
     return p_gu, s_gu_f, p_dn, s_dn_f
 
 
-def load_rot_shard(rot_path: Path, rank: int, world_size: int = 8) -> torch.Tensor:
+def load_rot_shard(rot_path: Path, rank: int, world_size: int = 16) -> torch.Tensor:
     from safetensors import safe_open
 
     path = Path(rot_path)
@@ -1067,7 +1066,7 @@ def _reserve_model_nd_slots(
     local_vocab: int,
     max_rope_positions: int,
     local_experts: int,
-    world_size: int = 8,
+    world_size: int = 16,
     *,
     load_draft: bool,
 ) -> None:

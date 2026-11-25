@@ -10,7 +10,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent / "megakernel"
 REPO = Path(__file__).resolve().parents[4]
-DEFAULT_OUT = REPO / "tests/.artifacts/builds/megakernel_tp8_ep8"
+DEFAULT_OUT = REPO / "tests/.artifacts/builds/megakernel_tp16_ep16"
 CPP_SOURCE_SUFFIXES = frozenset({".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cxx", ".cu"})
 UNSET_L78_MACROS = frozenset(
     {
@@ -53,7 +53,7 @@ BASE_FLAGS = (
     "-DQUERY_GROUPS_NARROW=1",
     "-DBF16_QUERY12_GROUPS=1",
     "-DGU_WIDE=1",
-    "-DATTENTION_HEADS=8",
+    "-DATTENTION_HEADS=4",
     "-DFFN_OP_NS=tilert_ffn_original_shared_gu_static",
     "-DROUTED_ROW_BALANCED=1",
     "-DROUTED_SHARED_PIPELINE=1",
@@ -142,7 +142,7 @@ R4_FLAGS = (
 )
 
 
-def _r4_flags(world_size: int = 8) -> tuple[str, ...]:
+def _r4_flags(world_size: int = 16) -> tuple[str, ...]:
     if int(world_size) == 16:
         drop = {"-DK112612_OVERLAP_SH_P4=1", "-DK112612_NO_FLAG9=1"}
         return (
@@ -166,7 +166,7 @@ def _r4_flags(world_size: int = 8) -> tuple[str, ...]:
     return R4_FLAGS
 
 
-def default_build_dir(world_size: int = 8) -> Path:
+def default_build_dir(world_size: int = 16) -> Path:
     env_dir = os.environ.get("TILERT_BUILD_DIR")
     if env_dir:
         return Path(env_dir)
@@ -762,7 +762,7 @@ def effective_tree_digest(
     return h.hexdigest()
 
 
-def effective_source_digest(flags: Sequence[str] = (), world_size: int = 8) -> str:
+def effective_source_digest(flags: Sequence[str] = (), world_size: int = 16) -> str:
     base = _topology_flags(world_size) if not flags else ()
     eff_flags = (
         (f"-DKERNEL_VER={112830}", *base, *_r4_flags(world_size)) if not flags else tuple(flags)
@@ -770,7 +770,7 @@ def effective_source_digest(flags: Sequence[str] = (), world_size: int = 8) -> s
     return effective_tree_digest(ROOT, eff_flags)
 
 
-def _topology_flags(world_size: int = 8) -> tuple[str, ...]:
+def _topology_flags(world_size: int = 16) -> tuple[str, ...]:
     ws = int(world_size)
     if ws not in (8, 16):
         raise ValueError(f"Unsupported world_size={world_size!r}; expected 8 or 16")
@@ -790,7 +790,7 @@ def build_chain(
     union_sfa: bool = False,
     force: bool = False,
     enable_kernel_prof: bool = False,
-    world_size: int = 8,
+    world_size: int = 16,
 ) -> tuple[Path, Path]:
     ws = int(world_size)
     if out_dir is None:
@@ -912,7 +912,7 @@ def main(argv=None):
     parser.add_argument("--union-sfa", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--enable-kernel-prof", action="store_true")
-    parser.add_argument("--world-size", type=int, default=8)
+    parser.add_argument("--world-size", type=int, default=16)
     args = parser.parse_args(argv)
     out_dir = Path(args.out) if args.out else None
     so_path, manifest_path = build_chain(

@@ -3190,13 +3190,12 @@ __aicore__ inline void Forward(
         const uint32_t p_mask = sh_quad4 ? 3U : 1U;
         const uint32_t sh_epoch = comm_base_epoch + 1U;
         if (comm_window != nullptr && !combine_shared) {
+#if defined(K11220_RS768_PUSH) || defined(K112600_RS768_HIW)
 #ifdef K11220_RS768_PUSH
-            const int64_t sh_rs_qcap = whole_layer_tree::RsQCap(comm_capacity, arguments.rows, sh_quad4);
-            sh_dst_base = reinterpret_cast<__gm__ bfloat16_t*>(
-                comm_window + layout.payload + (sh_epoch & p_mask) * layout.plane_bytes)
-                + static_cast<int64_t>(comm_rank) * (sh_rs_qcap * 768);
-#elif defined(K112600_RS768_HIW)
-            if (arguments.rows > 16) {
+            if (comm_ranks == 8) {
+#else
+            if (comm_ranks == 8 && arguments.rows > 16) {
+#endif
                 const int64_t sh_rs_qcap = whole_layer_tree::RsQCap(comm_capacity, arguments.rows, sh_quad4);
                 sh_dst_base = reinterpret_cast<__gm__ bfloat16_t*>(
                     comm_window + layout.payload + (sh_epoch & p_mask) * layout.plane_bytes)

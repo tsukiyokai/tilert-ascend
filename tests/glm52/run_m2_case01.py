@@ -44,15 +44,6 @@ except ModuleNotFoundError:
     from e2e_tp8_ep8.parity_gate import verify_e2e_run, verify_prompt_case
 
 FORBIDDEN_VLLM_PREFIXES: tuple[str, ...] = ("vllm", "vllm_ascend", "tilert.pd_vllm")
-DEFAULT_WHOLE_LAYER_BASE: dict[str, str] = {
-    "indexed": "/assets/runs/v3x58/build/indexed/whole_layer_indexed_attention_tp8.so",
-    "shared": "/assets/runs/v3x58/build/full/whole_layer_full_attention_tp8.so",
-    "ffn": "/sfs/shanshan/dspine-glm52/runtime_bundle_v5/agy_tp8/build/complete_ffn_tp8_ep8.so",
-    "metadata": (
-        "/sfs/shanshan/dspine-glm52/runtime_bundle_v5/agy_tp8/build/"
-        "layer_local_chain_tp8_ep8.so"
-    ),
-}
 
 
 def loaded_modules_has_vllm(modules: Any = None) -> bool:
@@ -127,7 +118,7 @@ def _resolve_base_whole_layer(args: argparse.Namespace) -> dict[str, str]:
         cand_run = Path(run_dir) / "whole_layer_base.json"
         if cand_run.is_file():
             return json.loads(cand_run.read_text(encoding="utf-8"))
-    return dict(DEFAULT_WHOLE_LAYER_BASE)
+    return {}
 
 
 def _prepare_build_artifacts(
@@ -144,7 +135,7 @@ def _prepare_build_artifacts(
         build_dir = Path(args.build_dir)
         chain_out_dir: Path | None = build_dir
     else:
-        base_dir = default_build_dir() if world_size == 8 else default_build_dir(world_size)
+        base_dir = default_build_dir(world_size)
         build_dir = base_dir / "prof" if enable_prof else base_dir
         chain_out_dir = None
     wl_json = build_dir / "whole_layer.json"
@@ -156,36 +147,24 @@ def _prepare_build_artifacts(
         if ready.exists():
             ready.unlink()
         with ThreadPoolExecutor(max_workers=3) as pool:
-            if world_size == 8:
-                f_chain = pool.submit(
-                    build_chain,
-                    out_dir=chain_out_dir,
-                    union_sfa=bool(args.union_sfa),
-                    enable_kernel_prof=enable_prof,
-                )
-                f_ops = pool.submit(build_dspine_ops, ops_dir)
-                f_l78 = pool.submit(
-                    build_draft_l78_k110419, out_dir=l78_dir, k_sfa=int(args.k_sfa)
-                )
-            else:
-                f_chain = pool.submit(
-                    build_chain,
-                    out_dir=chain_out_dir,
-                    union_sfa=bool(args.union_sfa),
-                    enable_kernel_prof=enable_prof,
-                    world_size=world_size,
-                )
-                f_ops = pool.submit(build_dspine_ops, ops_dir, world_size=world_size)
-                f_l78 = pool.submit(
-                    build_draft_l78_k110419,
-                    out_dir=l78_dir,
-                    k_sfa=int(args.k_sfa),
-                    world_size=world_size,
-                )
+            f_chain = pool.submit(
+                build_chain,
+                out_dir=chain_out_dir,
+                union_sfa=bool(args.union_sfa),
+                enable_kernel_prof=enable_prof,
+                world_size=world_size,
+            )
+            f_ops = pool.submit(build_dspine_ops, ops_dir, world_size=world_size)
+            f_l78 = pool.submit(
+                build_draft_l78_k110419,
+                out_dir=l78_dir,
+                k_sfa=int(args.k_sfa),
+                world_size=world_size,
+            )
             chain_so, _ = f_chain.result()
             f_ops.result()
             f_l78.result()
-        base_wl = _resolve_base_whole_layer(args)
+        base_wl = _resolve_base_whole_layer(args) if world_size == 8 else {}
         base_wl["tree"] = str(chain_so)
         wl_json.write_text(json.dumps(base_wl, indent=2) + "\n", encoding="utf-8")
         ready.write_text("ok\n", encoding="utf-8")

@@ -45,7 +45,7 @@ DSPINE_WALK_SHARED_CPP = """namespace dspine_shared {
 using namespace AscendC;
 
 #ifndef WORLD_SIZE
-#define WORLD_SIZE 8
+#define WORLD_SIZE 16
 #endif
 
 constexpr int32_t kDspineWorldSize = WORLD_SIZE;
@@ -7780,7 +7780,7 @@ def _dspine_ops_digest(k_flags: Sequence[str], h_flags: Sequence[str]) -> str:
     return h.hexdigest()
 
 
-def build_dspine_ops(out_dir: str | Path | None = None, world_size: int = 8) -> Path:
+def build_dspine_ops(out_dir: str | Path | None = None, world_size: int = 16) -> Path:
     ws = int(world_size)
     if ws not in (8, 16):
         raise ValueError(f"Unsupported world_size={world_size!r}; expected 8 or 16")
@@ -7871,6 +7871,6 @@ def build_dspine_ops(out_dir: str | Path | None = None, world_size: int = 8) -> 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=None)
-    parser.add_argument("--world-size", type=int, default=8)
+    parser.add_argument("--world-size", type=int, default=16)
     args = parser.parse_args()
     build_dspine_ops(args.out, world_size=args.world_size)

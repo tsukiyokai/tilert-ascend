@@ -1,9 +1,9 @@
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-WORLD_SIZE = 8
-EP_SIZE = 8
-LOCAL_EXPERTS = 32
+WORLD_SIZE = 16
+EP_SIZE = 16
+LOCAL_EXPERTS = 16
 PAGE_SIZE = 128
 TOPK = 2048
 MAIN_LAYERS = 78

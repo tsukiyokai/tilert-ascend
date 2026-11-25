@@ -11,7 +11,7 @@ import subprocess
 import torch
 import torch_npu
 
-from tilert.models.glm_5_2_ascend.abi import FFN_NAMESPACE, LocalRecords, Window
+from tilert.models.glm_5_2_ascend.abi import LocalRecords, TreeLibrary, Window
 from tilert.models.glm_5_2_ascend.ops.build_megakernel import (
     ASC_SUBDIRS,
     ROOT,
@@ -34,14 +34,6 @@ from tilert.models.glm_5_2_ascend.weights import (
 REPO = Path(__file__).resolve().parents[2]
 KERNEL_CPP = Path(__file__).resolve().with_name("microbench_tp16_kernel.cpp")
 DEFAULT_OUT = REPO / "tests/.artifacts/builds/microbench_tp16"
-DEFAULT_WHOLE_LAYER_BASE = {
-    "indexed": "/assets/runs/v3x58/build/indexed/whole_layer_indexed_attention_tp8.so",
-    "shared": "/assets/runs/v3x58/build/full/whole_layer_full_attention_tp8.so",
-    "ffn": "/sfs/shanshan/dspine-glm52/runtime_bundle_v5/agy_tp8/build/complete_ffn_tp8_ep8.so",
-    "metadata": (
-        "/sfs/shanshan/dspine-glm52/runtime_bundle_v5/agy_tp8/build/layer_local_chain_tp8_ep8.so"
-    ),
-}
 ATTN_SCALARS = (0.1352337788608801, 1e-6, 1e-6, 1e-6, 1e-6)
 
 
@@ -168,41 +160,11 @@ def build_microbench_tp16_lib(
     return so_path, manifest_path
 
 
-class BenchLibrary:
+class BenchLibrary(TreeLibrary):
 
     def __init__(self, so_path: Path):
         self.path = Path(so_path)
-        self.handle = ctypes.CDLL(str(self.path.resolve()))
-        u64_ptr = ctypes.POINTER(ctypes.c_uint64)
-        self.handle.layer_tp_tree_record_bytes.argtypes = [ctypes.c_int]
-        self.handle.layer_tp_tree_record_bytes.restype = ctypes.c_size_t
-        self.handle.layer_tp_tree_last_error.argtypes = []
-        self.handle.layer_tp_tree_last_error.restype = ctypes.c_char_p
-        self.config_bytes = int(self.handle.layer_tp_tree_record_bytes(0))
-        self.address_bytes = int(self.handle.layer_tp_tree_record_bytes(1))
-        if (self.config_bytes, self.address_bytes) != (664, 928):
-            raise RuntimeError(
-                f"Unexpected record sizes: {(self.config_bytes, self.address_bytes)}"
-            )
-        self.prepare_records = self.handle.layer_tp_tree_prepare_records
-        self.prepare_records.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.POINTER(ctypes.c_float),
-            u64_ptr,
-            u64_ptr,
-            ctypes.c_uint64,
-            u64_ptr,
-            u64_ptr,
-            u64_ptr,
-            u64_ptr,
-            u64_ptr,
-        ]
-        self.prepare_records.restype = ctypes.c_int
-
+        super().__init__(self.path, None)
         self.launch_indexed = self.handle.bench_tp16_indexed_attn_launch
         self.launch_indexed.argtypes = [
             ctypes.c_void_p,
@@ -250,58 +212,6 @@ class BenchLibrary:
             ctypes.c_uint64,
         ]
         self.launch_moe.restype = ctypes.c_int
-
-        self.handle.layer_tp_tree_initialize.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint64,
-        ]
-        self.handle.layer_tp_tree_initialize.restype = ctypes.c_int
-        self.handle.layer_tp_tree_window_create.argtypes = [
-            ctypes.c_int64,
-            ctypes.POINTER(ctypes.c_uint64),
-        ]
-        self.handle.layer_tp_tree_window_create.restype = ctypes.c_int
-        self.handle.layer_tp_tree_window_info.argtypes = [
-            ctypes.c_uint64,
-            ctypes.POINTER(ctypes.c_uint64),
-            ctypes.c_size_t,
-        ]
-        self.handle.layer_tp_tree_window_info.restype = ctypes.c_int
-        self.handle.layer_tp_tree_window_destroy.argtypes = [ctypes.c_uint64]
-        self.handle.layer_tp_tree_window_destroy.restype = ctypes.c_int
-        self.handle.layer_tp_tree_finalize.argtypes = []
-        self.handle.layer_tp_tree_finalize.restype = ctypes.c_int
-        self.handle.layer_tp_tree_submit.argtypes = [
-            ctypes.c_int,
-            ctypes.c_uint64,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_bool,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-            ctypes.c_uint64,
-        ]
-        self.handle.layer_tp_tree_submit.restype = ctypes.c_int
-
-    def check(self, status: int) -> None:
-        if status != 0:
-            msg = self.handle.layer_tp_tree_last_error().decode("utf-8")
-            raise RuntimeError(f"bench_tp16 status {status}: {msg}")
-
-    def initialize(self, device: int, rank: int, ranks: int, endpoint: str, heap_bytes: int):
-        self.check(
-            self.handle.layer_tp_tree_initialize(
-                device, rank, ranks, endpoint.encode("utf-8"), heap_bytes
-            )
-        )
-
-    def finalize(self):
-        self.check(self.handle.layer_tp_tree_finalize())
 
 
 def _nd(t: torch.Tensor) -> torch.Tensor:
@@ -514,19 +424,8 @@ def _decode_prof_acc(raw: list[int]) -> dict[str, int]:
     }
 
 
-def _load_prepare_libs(whole_layer_json: Path | None) -> dict[str, str]:
-    if whole_layer_json and whole_layer_json.is_file():
-        paths = json.loads(whole_layer_json.read_text("utf-8"))
-    else:
-        paths = dict(DEFAULT_WHOLE_LAYER_BASE)
-    for key in ("indexed", "shared", "ffn"):
-        torch.ops.load_library(str(paths[key]))
-    return paths
-
-
 def _prepare_width(
     bench_lib: BenchLibrary,
-    ffn_ops,
     base: dict,
     width: int,
     device: torch.device,
@@ -561,17 +460,17 @@ def _prepare_width(
     idx_s = _nd(base["idx_scale_base"].clone())
 
     idx_scratch, idx_tiling, idx_offsets, blocks, sync_a = (
-        torch.ops.tilert.indexed_attention_prepare(
+        bench_lib.prepare_indexed_attention(
             norm_out_idx[3], pages, table_pages, pages, table_pages, True, 24
         )
     )
-    sh_scratch, sh_tiling, f_blocks, sync_s = torch.ops.tilert.shared_full_attention_prepare(
+    sh_scratch, sh_tiling, f_blocks, sync_s = bench_lib.prepare_full_attention(
         norm_out_sh[3], pages, table_pages, 24
     )
     partial_idx = _nd(torch.zeros((width, 6144), dtype=torch.bfloat16, device=device))
     partial_sh = _nd(torch.zeros((width, 6144), dtype=torch.bfloat16, device=device))
     partial_moe = _nd(torch.zeros((width, 6144), dtype=torch.bfloat16, device=device))
-    bridge, body, sync = ffn_ops.prepare(partial_moe, 24, 1)
+    bridge, body, sync = bench_lib.prepare_ffn(partial_moe, 24, 1)
     if blocks != 24 or f_blocks != 24 or sync_a != sync or sync_s != sync:
         raise RuntimeError(f"Workspace mismatch blocks={(blocks, f_blocks)} sync={(sync_a, sync)}")
     selected = _nd(torch.zeros((width, 1, 2048), dtype=torch.int32, device=device))
@@ -672,8 +571,6 @@ def _run_single_die(args, so_path: Path, prof_so_path: Path | None) -> dict:
     dev = torch.device(args.device)
     torch.npu.set_device(dev)
     torch.npu.config.allow_internal_format = True
-    _load_prepare_libs(args.whole_layer_json)
-    ffn_ops = getattr(torch.ops, FFN_NAMESPACE)
     bench_lib = BenchLibrary(so_path)
     prof_lib = BenchLibrary(prof_so_path) if prof_so_path is not None else None
 
@@ -687,7 +584,7 @@ def _run_single_die(args, so_path: Path, prof_so_path: Path | None) -> dict:
 
     with torch.inference_mode():
         for m in args.widths:
-            state = _prepare_width(bench_lib, ffn_ops, base, m, dev)
+            state = _prepare_width(bench_lib, base, m, dev)
             rec_idx = state["rec_idx"]
             rec_sh = state["rec_sh"]
             ov_ids, ov_probs = make_override_routing(m, args.distinct_experts, 16, dev)
@@ -894,8 +791,6 @@ def _run_multi_die(args, so_path: Path) -> dict:
     dev = torch.device(f"npu:{rank}")
     torch.npu.set_device(dev)
     torch.npu.config.allow_internal_format = True
-    _load_prepare_libs(args.whole_layer_json)
-    ffn_ops = getattr(torch.ops, FFN_NAMESPACE)
     bench_lib = BenchLibrary(so_path)
     bench_lib.initialize(rank, rank, ranks, endpoint, 128 << 20)
     stream = torch.npu.Stream()
@@ -906,7 +801,7 @@ def _run_multi_die(args, so_path: Path) -> dict:
     try:
         with torch.inference_mode():
             for m in args.widths:
-                state = _prepare_width(bench_lib, ffn_ops, base, m, dev)
+                state = _prepare_width(bench_lib, base, m, dev)
                 rec = state["rec_idx"]
                 attn_sum = _nd(torch.zeros((m, 6144), dtype=torch.bfloat16, device=dev))
                 out = _nd(torch.zeros((m, 6144), dtype=torch.bfloat16, device=dev))

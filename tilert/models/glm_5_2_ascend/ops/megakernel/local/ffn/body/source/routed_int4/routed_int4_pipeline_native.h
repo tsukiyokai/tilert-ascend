@@ -103,9 +103,9 @@ struct Stages {
         if ASCEND_IS_AIV {
 #if defined(K11220_RS768_PUSH) || defined(K112600_RS768_HIW)
 #ifdef K11220_RS768_PUSH
-            const bool store_rs768 = true;
+            const bool store_rs768 = (comm_ranks == 8);
 #else
-            const bool store_rs768 = (rows > 16);
+            const bool store_rs768 = (comm_ranks == 8) && (rows > 16);
 #endif
             if (store_rs768 && rows > 0) {
                 using namespace AscendC;

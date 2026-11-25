@@ -483,14 +483,16 @@ __aicore__ inline void SfaPhase(AscendC::TPipe& pipe, const Config& config,
 #ifdef K11050_L78_SHARED_SFA
         if (tree_mask_gm == 0 && (config.rows == 4U || config.rows == 6U || config.rows == 8U)) {
             const uint32_t g_sh = (K11050_L78_SHARED_SFA == 32 && (config.rows & 3U) == 0U) ? 32U : 16U;
-            const uint32_t s2_eff = tiling.innerSplitParams.s2BaseSize;
-            tiling.baseParams.qSeqSize = (config.rows * kHeads) / g_sh;
-            tiling.baseParams.nNumOfQInOneGroup = g_sh;
-            tiling.baseParams.actualLenDimsQ = 0;
-            tiling.innerSplitParams.mBaseSize = g_sh;
-            tiling.singleCoreTensorSize.mmResUbSize = g_sh * ((s2_eff + 31U) & ~31U);
-            tiling.singleCoreTensorSize.bmm2ResUbSize = g_sh * kLatent;
-            q_lens = nullptr;
+            if ((config.rows * kHeads >= g_sh) && ((config.rows * kHeads) % g_sh == 0U)) {
+                const uint32_t s2_eff = tiling.innerSplitParams.s2BaseSize;
+                tiling.baseParams.qSeqSize = (config.rows * kHeads) / g_sh;
+                tiling.baseParams.nNumOfQInOneGroup = g_sh;
+                tiling.baseParams.actualLenDimsQ = 0;
+                tiling.innerSplitParams.mBaseSize = g_sh;
+                tiling.singleCoreTensorSize.mmResUbSize = g_sh * ((s2_eff + 31U) & ~31U);
+                tiling.singleCoreTensorSize.bmm2ResUbSize = g_sh * kLatent;
+                q_lens = nullptr;
+            }
         }
 #endif
         using AttentionType = SFAType<bfloat16_t, bfloat16_t, bfloat16_t,

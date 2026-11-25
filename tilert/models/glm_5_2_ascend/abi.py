@@ -18,10 +18,12 @@ from .config import (
     PAGE_SIZE,
     PREFIX_LEN,
     TOTAL_LAYERS,
+    WORLD_SIZE,
 )
 from .ops.build_megakernel import (
     R4_FLAGS,
     ROOT as _MK_ROOT,
+    _r4_flags,
     effective_source_digest,
     source_digest,
 )
@@ -168,23 +170,26 @@ def capture_prof_acc(source, width: int | None = None, *, sync: bool = True, cpu
 
 @dataclass(frozen=True)
 class Libraries:
-    indexed: Path
-    shared: Path
-    ffn: Path
-    metadata: Path
-    tree: Path
+    indexed: Path | None = None
+    shared: Path | None = None
+    ffn: Path | None = None
+    metadata: Path | None = None
+    tree: Path | None = None
 
     @classmethod
     def from_json(cls, path):
         path = Path(path).resolve()
         values = json.loads(path.read_text())
-        if set(values) != set(LIBRARY_HASHES):
-            raise ValueError("Whole-layer libraries require exactly five paths")
+        keys = set(values)
+        if keys != {"tree"} and keys != set(LIBRARY_HASHES):
+            raise ValueError("Whole-layer libraries require 'tree' or all five paths")
         return cls(
             **{name: (path.parent / value).resolve() for name, value in values.items()}
         )
 
     def tree_manifest(self):
+        if self.tree is None:
+            return None
         manifest_path = self.tree.with_suffix(".manifest.json")
         if manifest_path.is_file():
             return json.loads(manifest_path.read_text())
@@ -194,10 +199,13 @@ class Libraries:
         manifest = self.tree_manifest()
         if manifest is not None and manifest.get("flags"):
             return tuple(manifest["flags"])
-        return R4_FLAGS
+        return _r4_flags(WORLD_SIZE)
 
     def verify(self):
         for name, expected in LIBRARY_HASHES.items():
+            path = getattr(self, name)
+            if path is None:
+                continue
             if name == "tree":
                 manifest = self.tree_manifest()
                 if manifest is not None:
@@ -220,11 +228,15 @@ class Libraries:
                             raise ValueError("The built whole-layer tree source changed")
                     continue
             allowed = {expected} if isinstance(expected, str) else set(expected)
-            if _digest(getattr(self, name)) not in allowed:
+            if _digest(path) not in allowed:
                 raise ValueError(f"The frozen whole-layer {name} library changed")
 
     def paths(self):
-        return tuple(Path(getattr(self, name)) for name in LIBRARY_HASHES)
+        return tuple(
+            Path(getattr(self, name))
+            for name in LIBRARY_HASHES
+            if getattr(self, name) is not None
+        )
 
 
 class LocalRecords:
@@ -305,8 +317,10 @@ class LocalRecords:
         fn = (
             prepare_fn
             if prepare_fn is not None
-            else library.handle.layer_local_prepare_records
+            else getattr(library, "prepare_records", None)
         )
+        if fn is None:
+            fn = library.handle.layer_local_prepare_records
         status = fn(
             self.config,
             len(self.config),
@@ -461,6 +475,24 @@ class TreeLibrary:
         self._set_peer_weights_ptr = getattr(
             self.handle, "layer_tp_tree_set_peer_weights_ptr", None
         )
+        self._prepare_info = getattr(
+            self.handle, "layer_tp_tree_prepare_info", None
+        )
+        if self._prepare_info is not None:
+            self._prepare_info.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_bool,
+                ctypes.c_bool,
+                ctypes.c_int64,
+                U64_POINTER,
+                U64_POINTER,
+            ]
+            self._prepare_info.restype = ctypes.c_int
         self.prepare_records = getattr(
             self.handle, "layer_tp_tree_prepare_records", None
         )
@@ -504,6 +536,7 @@ class TreeLibrary:
         )
         if sizes != (664, 928, 48):
             raise RuntimeError(f"The TP layer record ABI changed: {sizes}")
+        self.config_bytes, self.address_bytes = sizes[0], sizes[1]
 
     def set_mask_ptr(self, ptr):
         if self._set_mask_ptr is not None:
@@ -517,6 +550,139 @@ class TreeLibrary:
         if status != 0:
             message = self.handle.layer_tp_tree_last_error().decode("utf-8")
             raise RuntimeError(f"TP layer status {status}: {message}")
+
+    def prepare_info(
+        self,
+        device,
+        rows,
+        pages,
+        table_pages,
+        index_pages,
+        index_table_pages,
+        quantized,
+        query_scale_bf16,
+        blocks,
+    ):
+        if self._prepare_info is None:
+            raise RuntimeError("TP tree library missing layer_tp_tree_prepare_info")
+        sync_base = ctypes.c_uint64()
+        out_bytes = (ctypes.c_uint64 * 5)()
+        self.check(
+            self._prepare_info(
+                int(device),
+                int(rows),
+                int(pages),
+                int(table_pages),
+                int(index_pages),
+                int(index_table_pages),
+                bool(quantized),
+                bool(query_scale_bf16),
+                int(blocks),
+                ctypes.byref(sync_base),
+                out_bytes,
+            )
+        )
+        return int(sync_base.value), tuple(int(v) for v in out_bytes)
+
+    def prepare_full_attention(self, token_x, pages, table_pages, blocks=24):
+        import torch
+
+        if token_x.device.type != "npu" or token_x.ndim != 2 or token_x.shape[1] != HIDDEN_SIZE:
+            raise ValueError("prepare_full_attention requires an NPU [M,6144] tensor")
+        rows = int(token_x.shape[0])
+        capacity = 16 if rows <= 16 else 32
+        dev = token_x.device
+        sync_base, (_, _, full_bytes, full_tiling_bytes, _) = self.prepare_info(
+            dev.index, rows, pages, table_pages, 0, 0, False, False, blocks
+        )
+        scratch = torch.empty((full_bytes,), dtype=torch.uint8, device=dev)
+        tiling = torch.zeros((capacity, full_tiling_bytes), dtype=torch.uint8, device=dev)
+        return scratch, tiling, int(blocks), sync_base
+
+    def prepare_indexed_attention(
+        self,
+        token_x,
+        pages,
+        table_pages,
+        index_pages,
+        index_table_pages,
+        quantized,
+        blocks=24,
+        query_scale_bf16=False,
+    ):
+        import torch
+
+        if token_x.device.type != "npu" or token_x.ndim != 2 or token_x.shape[1] != HIDDEN_SIZE:
+            raise ValueError("prepare_indexed_attention requires an NPU [M,6144] tensor")
+        rows = int(token_x.shape[0])
+        capacity = 16 if rows <= 16 else 32
+        dev = token_x.device
+        sync_base, (indexed_bytes, indexed_tiling_bytes, _, _, _) = self.prepare_info(
+            dev.index,
+            rows,
+            pages,
+            table_pages,
+            index_pages,
+            index_table_pages,
+            quantized,
+            query_scale_bf16,
+            blocks,
+        )
+        scratch = torch.empty((indexed_bytes,), dtype=torch.uint8, device=dev)
+        tiling = torch.zeros((capacity, indexed_tiling_bytes), dtype=torch.uint8, device=dev)
+        return scratch, tiling, {}, int(blocks), sync_base
+
+    def prepare_ffn(self, partial, blocks=24, weight_layout=1):
+        import torch
+
+        if partial.device.type != "npu" or partial.ndim != 2 or partial.shape[1] != HIDDEN_SIZE:
+            raise ValueError("prepare_ffn requires an NPU [M,6144] tensor")
+        if int(weight_layout) not in (0, 1):
+            raise ValueError(f"Unsupported FFN weight layout: {weight_layout}")
+        rows = int(partial.shape[0])
+        routes = rows * 8
+        dev = partial.device
+        sync_base, (_, _, _, _, shared_bytes) = self.prepare_info(
+            dev.index, rows, 0, 0, 0, 0, False, False, blocks
+        )
+        bridge = [
+            torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev),
+            torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev),
+            torch.empty((rows, 1), dtype=torch.float32, device=dev),
+            torch.empty((rows, 256), dtype=torch.float32, device=dev),
+            torch.empty((rows, 8), dtype=torch.float32, device=dev),
+            torch.empty((rows, 8), dtype=torch.int32, device=dev),
+            torch.empty((rows, HIDDEN_SIZE), dtype=torch.int8, device=dev),
+            torch.empty((rows, 1), dtype=torch.float32, device=dev),
+            torch.zeros((512,), dtype=torch.uint8, device=dev),
+            torch.empty((16 << 20,), dtype=torch.uint8, device=dev),
+            torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev),
+            torch.empty((rows, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev),
+        ]
+        body = [
+            torch.empty((2 * routes, 3072), dtype=torch.int8, device=dev),
+            torch.empty((2 * routes, 4096), dtype=torch.int32, device=dev),
+            torch.empty((2 * routes, 1024), dtype=torch.int8, device=dev),
+            torch.empty((routes,), dtype=torch.float32, device=dev),
+            torch.empty((2 * routes, 6144), dtype=torch.int32, device=dev),
+            torch.empty((rows, 8, 6144), dtype=torch.bfloat16, device=dev),
+            torch.zeros((512,), dtype=torch.uint8, device=dev),
+            torch.zeros((512,), dtype=torch.uint8, device=dev),
+            torch.empty((16 << 20,), dtype=torch.uint8, device=dev),
+            torch.empty((rows, 6144), dtype=torch.bfloat16, device=dev),
+            torch.empty((rows, 6144), dtype=torch.int8, device=dev),
+            torch.empty((rows,), dtype=torch.float32, device=dev),
+            torch.zeros((256,), dtype=torch.int32, device=dev),
+            torch.empty((256,), dtype=torch.int32, device=dev),
+            torch.empty((256,), dtype=torch.int32, device=dev),
+            torch.empty((256,), dtype=torch.int32, device=dev),
+            torch.empty((256,), dtype=torch.float32, device=dev),
+            torch.empty((shared_bytes,), dtype=torch.uint8, device=dev),
+            torch.zeros((1024,), dtype=torch.uint8, device=dev),
+            torch.empty((rows, 6144), dtype=torch.bfloat16, device=dev),
+            torch.zeros((264,), dtype=torch.int32, device=dev),
+        ]
+        return bridge, body, sync_base
 
     def initialize(self, device, rank, ranks, endpoint, heap_bytes):
         self.check(

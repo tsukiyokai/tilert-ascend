@@ -286,14 +286,14 @@ class Glm52AscendShowHands:
                 ]
                 if lw.mode == "shared":
                     layer_scratch, tiling, blocks, sync_a = (
-                        torch.ops.tilert.shared_full_attention_prepare(
+                        self.tree_lib.prepare_full_attention(
                             norm_outputs[3], pages, table_pages, 24
                         )
                     )
                     offsets = None
                 else:
                     layer_scratch, tiling, offsets, blocks, sync_a = (
-                        torch.ops.tilert.indexed_attention_prepare(
+                        self.tree_lib.prepare_indexed_attention(
                             norm_outputs[3],
                             pages,
                             table_pages,
@@ -307,7 +307,7 @@ class Glm52AscendShowHands:
                     if lw.mode == "bf16":
                         shared_scratch[scratch_key] = layer_scratch
                     else:
-                        max_scratch, _, _, _, _ = torch.ops.tilert.indexed_attention_prepare(
+                        max_scratch, _, _, _, _ = self.tree_lib.prepare_indexed_attention(
                             norm_outputs[3],
                             pages,
                             table_pages,
@@ -327,7 +327,7 @@ class Glm52AscendShowHands:
                     )
                 del layer_scratch
                 partial = torch.zeros((w, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev)
-                bridge, body, sync = self.ffn_ops.prepare(partial, 24, 1)
+                bridge, body, sync = self.tree_lib.prepare_ffn(partial, 24, 1)
                 if (
                     blocks != 24
                     or not sync
@@ -421,14 +421,13 @@ class Glm52AscendShowHands:
             from .abi import LocalRecords, PreparedLayer
 
             local = LocalRecords(
-                self.metadata_lib,
+                self.tree_lib,
                 *groups,
                 selected,
                 dims,
                 lw.scalars,
                 sync,
                 lw.mode != "shared",
-                prepare_fn=getattr(self.tree_lib, "prepare_records", None),
             )
             if li == 0:
                 local.indexed = 1 | 2 | 4
@@ -449,9 +448,7 @@ class Glm52AscendShowHands:
         import torch_npu
 
         from .abi import (
-            FFN_NAMESPACE,
             FrozenPrefixArena,
-            MetadataLibrary,
             OneSidedReduce,
             PreparedChain,
             SHMEM_HEAP_BYTES,
@@ -478,11 +475,9 @@ class Glm52AscendShowHands:
             )
 
         self.libraries = self._resolve_libraries()
-        for path in (self.libraries.indexed, self.libraries.shared, self.libraries.ffn):
-            torch.ops.load_library(str(path))
-        self.ffn_ops = getattr(torch.ops, FFN_NAMESPACE)
-        self.metadata_lib = MetadataLibrary(self.libraries.metadata, None)
         self.tree_lib = TreeLibrary(self.libraries.tree, None)
+        self.metadata_lib = self.tree_lib
+        self.ffn_ops = None
 
         if self.tp_group is not None:
             torch.distributed.barrier(group=self.tp_group)
