@@ -960,7 +960,10 @@ __aicore__ inline void RunBeamStepV3(
     float log_p_stop = -1.0e30F,
     int32_t min_stop_step = 2,
     int32_t min_stop_pool = 16,
-    bool prefix_tail_only = false)
+    bool prefix_tail_only = false,
+    uint64_t l79_indices_buf_gm = 0ULL,
+    uint64_t l79_eshr_slot_gm = 0ULL,
+    uint64_t l79_eshr_kvlen_gm = 0ULL)
 {
     if ASCEND_IS_AIV {
         if (draft_ctrl_gm != 0ULL) {
@@ -1106,10 +1109,19 @@ __aicore__ inline void RunBeamStepV3(
                 Fence<HardEvent::MTE3_MTE2>();
             }
 
-            GlobalTensor<int32_t> g_pre, g_idx;
+#ifdef K11089_L78_SFA_TOPK
+            const int32_t idx_stride = (k_sfa < 2048) ? 2048 : k_sfa;
+#else
+            const int32_t idx_stride = (l79_indices_buf_gm != 0ULL) ? k_sfa : 2048;
+#endif
+            GlobalTensor<int32_t> g_pre, g_idx, g_l79_idx;
             g_pre.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(prefix_topk_gm), 2048);
             g_idx.SetGlobalBuffer(
-                reinterpret_cast<__gm__ int32_t*>(indices_buf_gm), b_next * 2048);
+                reinterpret_cast<__gm__ int32_t*>(indices_buf_gm), b_next * idx_stride);
+            if (l79_indices_buf_gm != 0ULL) {
+                g_l79_idx.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t*>(l79_indices_buf_gm), b_next * idx_stride);
+            }
             auto ub_idx = ub_bf16.ReinterpretCast<int32_t>();
             const int32_t chunks_per_row = k_sfa / 64;
             const int32_t total_chunks = b_next * chunks_per_row;
@@ -1125,14 +1137,22 @@ __aicore__ inline void RunBeamStepV3(
                 } else {
                     Fence<HardEvent::MTE2_MTE3>();
                 }
-                DataCopy(g_idx[r * 2048 + pre_off], ub_idx, 64);
+                DataCopy(g_idx[r * idx_stride + pre_off], ub_idx, 64);
+                if (l79_indices_buf_gm != 0ULL) {
+                    if (ch == chunks_per_row - 1) {
+                        Fence<HardEvent::MTE3_S>();
+                        ub_idx.SetValue(63, 9296 + next_slot_cur + r);
+                        Fence<HardEvent::S_MTE3>();
+                    }
+                    DataCopy(g_l79_idx[r * idx_stride + pre_off], ub_idx, 64);
+                }
                 Fence<HardEvent::MTE3_MTE2>();
             }
 
             if (aiv == 0) {
-                GlobalTensor<int64_t> g_si, g_atoks, g_apids, g_ptoks, g_ppars, g_eslot;
+                GlobalTensor<int64_t> g_si, g_atoks, g_apids, g_ptoks, g_ppars, g_eslot, g_l79_eslot;
                 GlobalTensor<float> g_slp, g_ascs, g_arlp, g_amgs, g_pscs, g_prlp;
-                GlobalTensor<int32_t> g_anc, g_ekv;
+                GlobalTensor<int32_t> g_anc, g_ekv, g_l79_ekv;
                 g_si.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(seed_top_i_gm), 8);
                 g_slp.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(seed_top_lp_gm), 8);
                 g_atoks.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(active_toks_gm), 8);
@@ -1147,6 +1167,12 @@ __aicore__ inline void RunBeamStepV3(
                 g_anc.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(anc_slots_gm), 256);
                 g_eslot.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(eshr_slot_gm), b_next);
                 g_ekv.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(eshr_kvlen_gm), 1);
+                if (l79_eshr_slot_gm != 0ULL && l79_eshr_kvlen_gm != 0ULL) {
+                    g_l79_eslot.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ int64_t*>(l79_eshr_slot_gm), b_next);
+                    g_l79_ekv.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ int32_t*>(l79_eshr_kvlen_gm), 1);
+                }
 
                 DataCopy(ub_i64[16], g_si, 8);
                 DataCopy(ub_f32[0], g_slp, 8);
@@ -1175,6 +1201,7 @@ __aicore__ inline void RunBeamStepV3(
                         ub_f32.SetValue(32 + j, mg0);
                         ub_i64.SetValue(40 + j, static_cast<int64_t>(1 + j));
                         ub_i64.SetValue(48 + j, static_cast<int64_t>(sl));
+                        ub_i64.SetValue(56 + j, static_cast<int64_t>(sl + 46));
                         ub_f32.SetValue(64 + 1 + j, sc);
                         ub_f32.SetValue(80 + 1 + j, rlp);
                         ub_i64.SetValue(64 + 1 + j, tk);
@@ -1186,10 +1213,12 @@ __aicore__ inline void RunBeamStepV3(
                         ub_f32.SetValue(32 + j, 0.0F);
                         ub_i64.SetValue(40 + j, 0);
                         ub_i64.SetValue(48 + j, 9250);
+                        ub_i64.SetValue(56 + j, 9296);
                     }
                 }
                 auto ub_kv = ub_mr.ReinterpretCast<int32_t>();
                 ub_kv.SetValue(0, 9295);
+                ub_kv.SetValue(8, 9342);
                 Fence<HardEvent::S_MTE3>();
 
                 const uint32_t n_init = static_cast<uint32_t>(1 + b_next);
@@ -1202,6 +1231,11 @@ __aicore__ inline void RunBeamStepV3(
                 DataCopyPad(g_eslot, ub_i64[48], DataCopyExtParams{
                     1, static_cast<uint32_t>(b_next * sizeof(int64_t)), 0, 0, 0});
                 DataCopyPad(g_ekv, ub_kv, DataCopyExtParams{1, sizeof(int32_t), 0, 0, 0});
+                if (l79_eshr_slot_gm != 0ULL && l79_eshr_kvlen_gm != 0ULL) {
+                    DataCopyPad(g_l79_eslot, ub_i64[56], DataCopyExtParams{
+                        1, static_cast<uint32_t>(b_next * sizeof(int64_t)), 0, 0, 0});
+                    DataCopyPad(g_l79_ekv, ub_kv[8], DataCopyExtParams{1, sizeof(int32_t), 0, 0, 0});
+                }
                 DataCopyPad(g_pscs[0], ub_f32[64], DataCopyExtParams{
                     1, static_cast<uint32_t>(n_init * sizeof(float)), 0, 0, 0});
                 DataCopyPad(g_prlp[0], ub_f32[80], DataCopyExtParams{
@@ -1294,8 +1328,16 @@ __aicore__ inline void RunBeamStepV3(
             Fence<HardEvent::MTE3_S>();
 
             if (b_next > 0) {
+                GlobalTensor<int64_t> g_l79_eslot;
+                GlobalTensor<int32_t> g_l79_ekv;
                 g_eslot.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(eshr_slot_gm), b_next);
                 g_ekv.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(eshr_kvlen_gm), 1);
+                if (l79_eshr_slot_gm != 0ULL && l79_eshr_kvlen_gm != 0ULL) {
+                    g_l79_eslot.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ int64_t*>(l79_eshr_slot_gm), b_next);
+                    g_l79_ekv.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ int32_t*>(l79_eshr_kvlen_gm), 1);
+                }
 
                 float ba0 = -1.0e30F, ba1 = -1.0e30F, ba2 = -1.0e30F, ba3 = -1.0e30F;
                 int64_t bi0 = 0, bi1 = 0, bi2 = 0, bi3 = 0;
@@ -1314,6 +1356,7 @@ __aicore__ inline void RunBeamStepV3(
                 auto ub_npd = ub_i64[88];
                 auto ub_w_out = ub_i64[96];
                 auto ub_nslot = ub_i64[104];
+                auto ub_l79_nslot = ub_i64[112];
                 auto ub_nsc = ub_f32[16];
                 auto ub_nrlp = ub_f32[24];
                 auto ub_nmg = ub_f32[32];
@@ -1340,6 +1383,7 @@ __aicore__ inline void RunBeamStepV3(
                         ub_npd.SetValue(j, static_cast<int64_t>(pool_off + top_i));
                         ub_w_out.SetValue(j, static_cast<int64_t>(src_bi));
                         ub_nslot.SetValue(j, static_cast<int64_t>(sl));
+                        ub_l79_nslot.SetValue(j, static_cast<int64_t>(sl + 46));
                     } else {
                         ub_ntk.SetValue(j, 0);
                         ub_nsc.SetValue(j, 0.0F);
@@ -1348,6 +1392,7 @@ __aicore__ inline void RunBeamStepV3(
                         ub_npd.SetValue(j, 0);
                         ub_w_out.SetValue(j, 0);
                         ub_nslot.SetValue(j, 9250);
+                        ub_l79_nslot.SetValue(j, 9296);
                     }
                 }
                 bool do_early_stop = false;
@@ -1372,6 +1417,7 @@ __aicore__ inline void RunBeamStepV3(
                 } else {
                     ub_w_out.SetValue(4, next_pos);
                     ub_kv.SetValue(0, 9295);
+                    ub_kv.SetValue(8, 9342);
                     Fence<HardEvent::S_MTE3>();
                     DataCopy(g_anc, ub_anew, 256);
                     DataCopy(g_atoks, ub_ntk, 8);
@@ -1383,6 +1429,12 @@ __aicore__ inline void RunBeamStepV3(
                     DataCopyPad(g_eslot, ub_nslot, DataCopyExtParams{
                         1, static_cast<uint32_t>(b_next * sizeof(int64_t)), 0, 0, 0});
                     DataCopyPad(g_ekv, ub_kv, DataCopyExtParams{1, sizeof(int32_t), 0, 0, 0});
+                    if (l79_eshr_slot_gm != 0ULL && l79_eshr_kvlen_gm != 0ULL) {
+                        DataCopyPad(g_l79_eslot, ub_l79_nslot, DataCopyExtParams{
+                            1, static_cast<uint32_t>(b_next * sizeof(int64_t)), 0, 0, 0});
+                        DataCopyPad(g_l79_ekv, ub_kv[8], DataCopyExtParams{
+                            1, sizeof(int32_t), 0, 0, 0});
+                    }
                 }
             }
         }
@@ -1436,10 +1488,19 @@ __aicore__ inline void RunBeamStepV3(
                     Fence<HardEvent::MTE3_MTE2>();
                 }
 
-                GlobalTensor<int32_t> g_pre, g_idx;
+#ifdef K11089_L78_SFA_TOPK
+                const int32_t idx_stride = (k_sfa < 2048) ? 2048 : k_sfa;
+#else
+                const int32_t idx_stride = (l79_indices_buf_gm != 0ULL) ? k_sfa : 2048;
+#endif
+                GlobalTensor<int32_t> g_pre, g_idx, g_l79_idx;
                 g_pre.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(prefix_topk_gm), 2048);
                 g_idx.SetGlobalBuffer(
-                    reinterpret_cast<__gm__ int32_t*>(indices_buf_gm), b_next * 2048);
+                    reinterpret_cast<__gm__ int32_t*>(indices_buf_gm), b_next * idx_stride);
+                if (l79_indices_buf_gm != 0ULL) {
+                    g_l79_idx.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ int32_t*>(l79_indices_buf_gm), b_next * idx_stride);
+                }
                 auto ub_idx = ub_bf16.ReinterpretCast<int32_t>();
                 const int32_t chunks_per_row = k_sfa / 64;
                 const int32_t n_causal = d + 1;
@@ -1453,7 +1514,15 @@ __aicore__ inline void RunBeamStepV3(
                             ub_idx.SetValue(start_u + u, ub_anc.GetValue(aiv * 32 + u));
                         }
                         Fence<HardEvent::S_MTE3>();
-                        DataCopy(g_idx[aiv * 2048 + pre_off], ub_idx, 64);
+                        DataCopy(g_idx[aiv * idx_stride + pre_off], ub_idx, 64);
+                        if (l79_indices_buf_gm != 0ULL) {
+                            Fence<HardEvent::MTE3_S>();
+                            for (int32_t u = 0; u < n_causal; ++u) {
+                                ub_idx.SetValue(start_u + u, 46 + ub_anc.GetValue(aiv * 32 + u));
+                            }
+                            Fence<HardEvent::S_MTE3>();
+                            DataCopy(g_l79_idx[aiv * idx_stride + pre_off], ub_idx, 64);
+                        }
                         Fence<HardEvent::MTE3_MTE2>();
                     }
                 } else {
@@ -1473,7 +1542,18 @@ __aicore__ inline void RunBeamStepV3(
                         } else {
                             Fence<HardEvent::MTE2_MTE3>();
                         }
-                        DataCopy(g_idx[r * 2048 + pre_off], ub_idx, 64);
+                        DataCopy(g_idx[r * idx_stride + pre_off], ub_idx, 64);
+                        if (l79_indices_buf_gm != 0ULL) {
+                            if (ch == chunks_per_row - 1) {
+                                Fence<HardEvent::MTE3_S>();
+                                const int32_t start_u = 64 - n_causal;
+                                for (int32_t u = 0; u < n_causal; ++u) {
+                                    ub_idx.SetValue(start_u + u, 46 + ub_anc.GetValue(r * 32 + u));
+                                }
+                                Fence<HardEvent::S_MTE3>();
+                            }
+                            DataCopy(g_l79_idx[r * idx_stride + pre_off], ub_idx, 64);
+                        }
                         Fence<HardEvent::MTE3_MTE2>();
                     }
                 }
@@ -2308,7 +2388,8 @@ __aicore__ inline void RunDraftHeadTopk(
     int32_t ranks,
     float eps,
     uint32_t explicit_epoch = 0U,
-    bool skip_stage1 = false)
+    bool skip_stage1 = false,
+    uint64_t vocab_lut_gm = 0ULL)
 {
     int32_t eff = m_rows;
     if (q_len_gm != 0ULL) {
@@ -2630,7 +2711,7 @@ __aicore__ inline void RunDraftHeadTopk(
             (col_begin + chunk < vocab_valid) ? (col_begin + chunk) : vocab_valid;
         const int32_t len = (col_end > col_begin) ? (col_end - col_begin) : 0;
 
-        TBuf<TPosition::VECCALC> b_i32, b_ws8, b_x, b_bf16, b_blk, b_tmp, b_work, b_sum, b_out;
+        TBuf<TPosition::VECCALC> b_i32, b_ws8, b_x, b_bf16, b_blk, b_tmp, b_work, b_sum, b_out, b_lut;
         pipe.InitBuffer(b_i32, 2048 * 4);
         pipe.InitBuffer(b_ws8, 2048 * 4);
         pipe.InitBuffer(b_x, 2048 * 4);
@@ -2640,6 +2721,9 @@ __aicore__ inline void RunDraftHeadTopk(
         pipe.InitBuffer(b_work, 2048 * 4);
         pipe.InitBuffer(b_sum, 64);
         pipe.InitBuffer(b_out, 512);
+        if (vocab_lut_gm != 0ULL) {
+            pipe.InitBuffer(b_lut, 2048 * 4);
+        }
         auto ub_i32 = b_i32.Get<int32_t>();
         auto ub_ws8 = b_ws8.Get<float>();
         auto ub_x = b_x.Get<float>();
@@ -2649,13 +2733,17 @@ __aicore__ inline void RunDraftHeadTopk(
         auto ub_work = b_work.Get<float>();
         auto ub_sum = b_sum.Get<float>();
         auto ub_out = b_out.Get<float>();
+        auto ub_lut = (vocab_lut_gm != 0ULL) ? b_lut.Get<int32_t>() : ub_i32;
 
         const int32_t acc_stride = ((vocab_valid + 31) / 32) * 32;
-        GlobalTensor<int32_t> g_acc;
+        GlobalTensor<int32_t> g_acc, g_lut;
         GlobalTensor<float> g_ws8, g_act_s, g_work, g_gather;
         g_acc.SetGlobalBuffer(
             reinterpret_cast<__gm__ int32_t*>(acc_i32_ws_gm),
             static_cast<uint64_t>(eff) * acc_stride);
+        if (vocab_lut_gm != 0ULL) {
+            g_lut.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(vocab_lut_gm), vocab_valid);
+        }
         g_ws8.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(w_s8_gm), vocab_valid);
         g_act_s.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(act_s_ws_gm), eff);
         g_work.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(work_gm), 48 * 16);
@@ -2692,6 +2780,12 @@ __aicore__ inline void RunDraftHeadTopk(
                 ub_ws8, g_ws8[col_begin],
                 DataCopyExtParams{1, static_cast<uint32_t>(len * 4), 0, 0, 0},
                 DataCopyPadExtParams<float>{false, 0, 0, 0});
+            if (vocab_lut_gm != 0ULL) {
+                DataCopyPad(
+                    ub_lut, g_lut[col_begin],
+                    DataCopyExtParams{1, static_cast<uint32_t>(len * 4), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
             Fence<HardEvent::MTE2_V>();
             const int32_t len_a16 = (len + 15) & ~15;
             Cast(ub_tmp, ub_i32, RoundMode::CAST_RINT, len_a16);
@@ -2715,9 +2809,12 @@ __aicore__ inline void RunDraftHeadTopk(
                 if (ub_blk.GetValue(2 * b) > KthTop4(k, tv0, tv1, tv2, tv3)) {
                     const int32_t j_end = ((b + 1) * 64 < len) ? ((b + 1) * 64) : len;
                     for (int32_t j = b * 64; j < j_end; ++j) {
+                        const int64_t tok_id = (vocab_lut_gm != 0ULL)
+                            ? static_cast<int64_t>(ub_lut.GetValue(j))
+                            : static_cast<int64_t>(vocab_start + col_begin + j);
                         InsertTop4(
                             ub_x.GetValue(j),
-                            static_cast<int64_t>(vocab_start + col_begin + j),
+                            tok_id,
                             tv0, tv1, tv2, tv3, ti0, ti1, ti2, ti3);
                     }
                 }

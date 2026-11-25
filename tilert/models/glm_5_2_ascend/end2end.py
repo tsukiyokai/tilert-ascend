@@ -247,6 +247,13 @@ class Glm52AscendShowHands:
         self._arena_pool.clear()
         shared_scratch = {}
         prepared_layers = []
+        self._l25_res = None
+        self._l51_res = None
+        has_l79 = bool(
+            self.arena is not None
+            and self.arena.draft is not None
+            and self.arena.draft.cal_wt.has_l79
+        )
         prev_out = None
         prev_res = None
 
@@ -262,7 +269,13 @@ class Glm52AscendShowHands:
                 caches.append(self.prefix.views[f"index_scale.{li}"].view(pages, PAGE_SIZE))
 
             scratch_key = (w, pages, table_pages)
-            pool_key = (w, lw.mode, pages, table_pages, li % 2)
+            pool_key = (
+                w,
+                lw.mode,
+                pages,
+                table_pages,
+                li if (has_l79 and li in (26, 52)) else li % 2,
+            )
             if pool_key not in self._arena_pool:
                 norm_outputs = [
                     torch.zeros((w, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev),
@@ -353,6 +366,10 @@ class Glm52AscendShowHands:
 
             hs_in = l0_normed if li == 0 else prev_out
             res_in = t_emb_out if li == 0 else prev_res
+            if has_l79 and li == 26:
+                self._l25_res = norm_outputs[1]
+            elif has_l79 and li == 52:
+                self._l51_res = norm_outputs[1]
             norm = [hs_in, res_in, lw.input_gamma, *norm_outputs]
             main_meta = [
                 self.target_sin,
@@ -571,11 +588,24 @@ class Glm52AscendShowHands:
             "tree_mask_i32": self.arena.tree_mask_i32,
             "target_hidden": self.target_hidden,
             "target_tokens": self.target_tokens,
+            "l25_res": self._l25_res,
+            "l51_res": self._l51_res,
         }
         self.hctrl = ZeroLagHorizonController()
         is_tp16 = self.world_size == 16
+        has_l79 = bool(
+            self.arena is not None
+            and self.arena.draft is not None
+            and self.arena.draft.cal_wt.has_l79
+        )
         if self.b_scheds is not None:
             b_scheds_default = self.b_scheds
+        elif is_tp16 and has_l79:
+            b_scheds_default = [
+                [4, 4, 2, 2, 2, 2] + [1] * 8,
+                [4, 4, 4, 2, 2, 2] + [1] * 10,
+                [4, 4, 4, 2, 2, 2] + [1] * 10,
+            ]
         elif is_tp16:
             b_scheds_default = [
                 [4, 4, 2, 2, 2, 2] + [1] * 10,
@@ -588,14 +618,23 @@ class Glm52AscendShowHands:
                 [4, 4, 4, 4, 2, 2, 2, 2, 1, 1],
                 [4, 4, 4, 4, 2, 2, 2, 2, 1, 1],
             ]
-        eff_beta_depth = 0.0 if self.beta_depth is None else float(self.beta_depth)
+        eff_beta_depth = (
+            (float(self.arena.draft.cal_wt.beta_depth) if (is_tp16 and has_l79) else 0.0)
+            if self.beta_depth is None
+            else float(self.beta_depth)
+        )
         eff_min_w_act = (6 if is_tp16 else 10) if self.min_w_act is None else int(self.min_w_act)
         if not 0 <= eff_min_w_act <= 255:
             raise ValueError(f"min_w_act out of [0, 255]: {eff_min_w_act}")
+        raw_max_w = (
+            (14 if (is_tp16 and has_l79) else None)
+            if self.max_w_act is None
+            else self.max_w_act
+        )
         eff_max_w_act = (
             None
-            if self.max_w_act is None or int(self.max_w_act) <= 0
-            else min(int(self.width), int(self.max_w_act))
+            if raw_max_w is None or int(raw_max_w) <= 0
+            else min(int(self.width), int(raw_max_w))
         )
         if eff_max_w_act is not None:
             if eff_max_w_act < int(self.width) and (eff_max_w_act & 1) != 0:
@@ -605,9 +644,15 @@ class Glm52AscendShowHands:
             if eff_max_w_act < eff_min_w_act:
                 raise ValueError(f"max_w_act {eff_max_w_act} < min_w_act {eff_min_w_act}")
         eff_t_base_ms = (
-            (30.0 if is_tp16 else 41.5) if self.t_base_ms is None else float(self.t_base_ms)
+            ((28.5 if has_l79 else 30.0) if is_tp16 else 41.5)
+            if self.t_base_ms is None
+            else float(self.t_base_ms)
         )
-        eff_c_w_ms = (0.50 if is_tp16 else 0.68) if self.c_w_ms is None else float(self.c_w_ms)
+        eff_c_w_ms = (
+            ((0.35 if has_l79 else 0.50) if is_tp16 else 0.68)
+            if self.c_w_ms is None
+            else float(self.c_w_ms)
+        )
         eff_p_stop = (0.14 if is_tp16 else 0.0) if self.p_stop is None else float(self.p_stop)
         self.drafter = CalibratedL78V3Runner(
             self.arena,
@@ -625,7 +670,7 @@ class Glm52AscendShowHands:
             beta_depth=eff_beta_depth,
             k_sfa=self.k_sfa,
             min_w_act=eff_min_w_act,
-            max_w_act=self.max_w_act,
+            max_w_act=eff_max_w_act,
             t_base_ms=eff_t_base_ms,
             c_w_ms=eff_c_w_ms,
             narrow_topk=True,

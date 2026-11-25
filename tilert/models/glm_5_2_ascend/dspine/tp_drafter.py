@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 
-from ..abi import LocalRecords, _alloc_aligned
+from ..abi import LocalRecords, Window, _alloc_aligned
 from ..config import HIDDEN_SIZE, K_NORM_EPS, RMS_NORM_EPS, VOCAB_SIZE
 from .build_dspine_ops import build_dspine_ops, default_build_dir
 from .calibrated_l78 import (
@@ -375,6 +375,25 @@ def _bind_draft_klib(so_path: Path, ver: int):
             ctypes.c_int32,
         ]
         fn_walk.restype = ctypes.c_int
+    fn_walk_2l = getattr(lib, f"layer_tp_tree_draft_walk_2l_launch_K{ver}", None)
+    if fn_walk_2l is not None:
+        fn_walk_2l.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+        ]
+        fn_walk_2l.restype = ctypes.c_int
+    fn_seed0_2l = getattr(lib, f"layer_tp_tree_seed0_2l_launch_K{ver}", None)
+    if fn_seed0_2l is not None:
+        fn_seed0_2l.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        ]
+        fn_seed0_2l.restype = ctypes.c_int
     fn_m(0)
     return lib, fn_m, fn_i, fn_s, fn_kvc
 
@@ -667,6 +686,21 @@ class CalibratedL78V3Runner:
 
         self.seed_args_dev = None
         self.fn_set_seed_args = None
+        self.fn_walk = None
+        self.fn_walk_2l = None
+        self.fn_seed0_2l = None
+        self.l79_win = None
+        self.l79_draft_indices_buf = None
+        self.l79_layer_pw = None
+        self.l79_dense_ws = None
+        self.fc_w_nz = None
+        self.fc_in = None
+        self.fc_part = None
+        self.l79_eshr_steps = []
+        self.l79_seed_entry = None
+        self.l79_seed_step_dev = None
+        self.seed0_2l_args_dev = None
+        self.l79_walk_steps_dev = None
         self._build_v3_entries()
         self.sync_addr = int(self.entry_cal_idx_1.sync)
 
@@ -724,6 +758,20 @@ class CalibratedL78V3Runner:
         self.walk_steps_dev = self._alloc_from(
             torch.frombuffer(bytearray(steps_payload), dtype=torch.uint8), 64
         )
+        if self.wt.has_l79 and self.l79_eshr_steps:
+            l79_raw = [
+                struct.pack("<QQ", eshr.local.sync, int(eshr.local.indexed))
+                + eshr.local.config.raw
+                + eshr.local.addresses.raw
+                + eshr.comm_buf.raw
+                for eshr in self.l79_eshr_steps
+            ]
+            l79_payload = b"".join(l79_raw)
+            if len(l79_payload) != self.max_steps * 1656:
+                raise RuntimeError("L79 draft walk ChainStep byte length mismatch")
+            self.l79_walk_steps_dev = self._alloc_from(
+                torch.frombuffer(bytearray(l79_payload), dtype=torch.uint8), 64
+            )
         self._pack_walk_args()
         torch.npu.synchronize(self.dev)
 
@@ -829,14 +877,22 @@ class CalibratedL78V3Runner:
             float(self.log_p_stop),
         ]
         payload = struct.pack(
-            "<" + "Q" * 244 + "i" * 18 + "f" * 6 + "i" * 64,
+            "<" + "Q" * 244 + "i" * 18 + "f" * 6 + "i" * 64 + "Q" * 6,
             *u64_fields,
             *i32_fields,
             *f32_fields,
             *m_rows_pad,
             *k_top_pad,
+            int(self.l79_walk_steps_dev.data_ptr()) if self.l79_walk_steps_dev is not None else 0,
+            int(self.l79_layer_pw.data_ptr()) if self.l79_layer_pw is not None else 0,
+            int(self.l79_draft_indices_buf.data_ptr())
+            if self.l79_draft_indices_buf is not None
+            else 0,
+            int(self.l79_dense_ws.data_ptr()) if self.l79_dense_ws is not None else 0,
+            0,
+            0,
         )
-        if len(payload) != 2304:
+        if len(payload) != 2352:
             raise RuntimeError("DraftWalkArgs byte length mismatch")
         self.walk_args_dev = self._alloc_from(
             torch.frombuffer(bytearray(payload), dtype=torch.uint8), 64
@@ -904,6 +960,8 @@ class CalibratedL78V3Runner:
         need_ver = L78_VARIANT_SPECS[self.k_sfa][0]
         klib, _, fn_i, fn_s_rollout, fn_kvc = klibs_by_ver[need_ver]
         self.fn_walk = getattr(klib, f"layer_tp_tree_draft_walk_launch_K{need_ver}", None)
+        self.fn_walk_2l = getattr(klib, f"layer_tp_tree_draft_walk_2l_launch_K{need_ver}", None)
+        self.fn_seed0_2l = getattr(klib, f"layer_tp_tree_seed0_2l_launch_K{need_ver}", None)
         fn_exact = getattr(klib, f"layer_tp_tree_set_exact_idx_ptrs_K{need_ver}", None)
         if fn_exact is not None:
             fn_exact(
@@ -920,7 +978,7 @@ class CalibratedL78V3Runner:
         if self.fn_set_seed_args is not None:
             self.fn_set_seed_args.argtypes = [ctypes.c_uint64]
             self.fn_set_seed_args.restype = None
-            if self.world_size == 16:
+            if self.world_size == 16 and not self.wt.has_l79:
                 s0_gamma = (
                     self.wt.logit_norm_seed0
                     if self.wt.logit_norm_seed0 is not None
@@ -1155,6 +1213,243 @@ class CalibratedL78V3Runner:
             if (self.world_size == 16 and self.w > self.COMMIT_M)
             else None
         )
+        if self.world_size == 16 and self.wt.has_l79:
+            self.l79_win = Window(self.l78_win.library, 32)
+            self.l79_draft_indices_buf = torch.zeros((32, 2048), dtype=torch.int32, device=dev)
+            pw_u8 = torch.zeros((640,), dtype=torch.uint8, device=dev)
+            pw_hdr = torch.tensor(
+                [int(t.data_ptr()) for t in self.wt.l79_dense_packed],
+                dtype=torch.uint64,
+            )
+            pw_u8[128:160].view(torch.uint64).copy_(pw_hdr.to(dev))
+            self.l79_layer_pw = pw_u8
+            _, self.l79_dense_ws = self._alloc_bytes(1024 * 1024, 64, zero=True)
+            self.fc_in = torch.zeros((1, 3 * self.shard_dim), dtype=torch.bfloat16, device=dev)
+            self.fc_part = torch.zeros((1, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev)
+            k_fc = int(self.wt.fc_w_local.shape[0])
+            k_steps_fc = k_fc // 128
+            self.fc_w_nz = (
+                self.wt.fc_w_local.t()
+                .contiguous()
+                .view(24, 4, 4, 16, k_steps_fc, 8, 16)
+                .permute(0, 4, 1, 5, 2, 3, 6)
+                .contiguous()
+            )
+            l79_main = [
+                self.wt.l79_w_dq_q8_nz,
+                self.wt.l79_w_uq_qr_q8_nz,
+                self.wt.l79_w_uk_t,
+                self.wt.l79_w_dkv_kr_q8_nz,
+                self.wt.l79_w_dq_scale,
+                self.wt.l79_w_uq_qr_scale,
+                self.wt.l79_w_dkv_kr_scale,
+                self.wt.l79_q_a_norm,
+                self.wt.l79_kv_a_norm,
+            ]
+            l79_tail = [
+                self.wt.l79_w_uv_packed,
+                self.wt.l79_w_o_packed,
+                self.wt.l79_w_o_scale,
+            ]
+            l79_post = [self.wt.l79_post_gamma, dw.post[1], dw.post[2]]
+            l79_caches = [*caches_shr, None, None]
+
+            def make_l79_entry(
+                m_rows: int,
+                norm_in,
+                norm_res,
+                sin_buf,
+                cos_buf,
+                q_len_t,
+                slot_val_start: int,
+                kv_len_t,
+                shared_topk,
+                reuse_ws=None,
+            ):
+                if reuse_ws is None:
+                    ws = _DraftEntry()
+                    ws.m = m_rows
+                    ws.norm_outputs = [
+                        empty((m_rows, HIDDEN_SIZE), torch.bfloat16),
+                        empty((m_rows, HIDDEN_SIZE), torch.bfloat16),
+                        empty((m_rows,), torch.float32),
+                        empty((m_rows, HIDDEN_SIZE), torch.int8),
+                        empty((m_rows, 1), torch.float32),
+                    ]
+                    ws.slot_i64 = empty((m_rows,), torch.int64)
+                    ws.slot_i64.copy_(
+                        torch.arange(
+                            slot_val_start, slot_val_start + m_rows, dtype=torch.int64, device=dev
+                        )
+                    )
+                    ws.kv_len = (
+                        kv_len_t
+                        if kv_len_t is not None
+                        else torch.zeros((1,), dtype=torch.int32, device=dev)
+                    )
+                    ws.scratch, ws.tiling, blocks, ws.sync = (
+                        torch.ops.tilert.shared_full_attention_prepare(
+                            ws.norm_outputs[3], pages, table_pages, 24
+                        )
+                    )
+                    ws.partial = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
+                    ws.bridge, ws.body, sync_f = self.ffn_ops.prepare(ws.partial, 24, 1)
+                    if blocks != 24 or ws.sync != sync_f:
+                        raise RuntimeError("L79 draft entry FFN workspace mismatch")
+                    ws.attention_sum = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
+                    ws.output = empty((m_rows, HIDDEN_SIZE), torch.bfloat16)
+                else:
+                    ws = reuse_ws
+
+                em = copy.copy(ws)
+                em.sin_buf = sin_buf
+                em.cos_buf = cos_buf
+                em.q_len = q_len_t
+                if kv_len_t is not None:
+                    em.kv_len = kv_len_t
+                norm = [norm_in, norm_res, self.wt.l79_input_gamma, *ws.norm_outputs]
+                main_meta = [sin_buf, cos_buf, ws.slot_i64, q_len_t, em.kv_len, raw_mt]
+                addrs = [
+                    *norm[3:4], *norm[6:8], *l79_main,
+                    *([None] * 6), *l79_tail, None,
+                    *main_meta, *([None] * 6), *l79_caches,
+                    ws.scratch, ws.tiling, ws.partial,
+                ]
+                dims = (m_rows, pages, table_pages, pages, table_pages, 24, 0, 0, 0)
+                groups = (
+                    norm,
+                    addrs,
+                    l79_post,
+                    list(dw.routed),
+                    ws.bridge,
+                    ws.body,
+                    list(dw.shared),
+                )
+                em.local = LocalRecords(
+                    self.metadata_lib,
+                    *groups,
+                    shared_topk,
+                    dims,
+                    dw.scalars,
+                    ws.sync,
+                    False,
+                    prepare_fn=getattr(klib, f"layer_tp_tree_prepare_records_K{need_ver}", None),
+                )
+                l79_comm_raw = struct.pack(
+                    "<QQQQqii",
+                    self.l79_win.address,
+                    self.l79_win.bytes,
+                    ws.attention_sum.data_ptr(),
+                    ws.output.data_ptr(),
+                    self.l79_win.capacity,
+                    self.l79_win.rank,
+                    self.l79_win.ranks,
+                )
+                em.comm_buf = ctypes.create_string_buffer(l79_comm_raw, 48)
+                return ws, em
+
+            self._l79_ws_shr = {}
+            self.l79_eshr_steps = []
+            for s, m_rows in enumerate(self.step_m_rows):
+                eshr = self.eshr_steps[s]
+                reuse = self._l79_ws_shr.get(m_rows)
+                l79_ws, l79_em = make_l79_entry(
+                    m_rows,
+                    eshr.output,
+                    eshr.bridge[1],
+                    eshr.sin_buf,
+                    eshr.cos_buf,
+                    eshr.q_len,
+                    9296,
+                    None,
+                    self.l79_draft_indices_buf[:m_rows].view(m_rows, 1, 2048),
+                    reuse_ws=reuse,
+                )
+                if reuse is None:
+                    self._l79_ws_shr[m_rows] = l79_ws
+                self.l79_eshr_steps.append(l79_em)
+
+            e1 = self.entry_cal_idx_1
+            l79_s0_in = empty((1, HIDDEN_SIZE), torch.bfloat16)
+            l79_s0_res = empty((1, HIDDEN_SIZE), torch.bfloat16)
+            self._l79_ws_s0, self.l79_seed_entry = make_l79_entry(
+                1,
+                l79_s0_in,
+                l79_s0_res,
+                e1.sin_buf,
+                e1.cos_buf,
+                e1.q_len,
+                9343,
+                e1.kv_len,
+                self.draft_indices_buf[:1].view(1, 1, 2048),
+                reuse_ws=None,
+            )
+            s0_step_raw = (
+                struct.pack(
+                    "<QQ", self.l79_seed_entry.local.sync, int(self.l79_seed_entry.local.indexed)
+                )
+                + self.l79_seed_entry.local.config.raw
+                + self.l79_seed_entry.local.addresses.raw
+                + self.l79_seed_entry.comm_buf.raw
+            )
+            self.l79_seed_step_dev = self._alloc_from(
+                torch.frombuffer(bytearray(s0_step_raw), dtype=torch.uint8), 64
+            )
+            s0_gamma = (
+                self.wt.logit_norm_seed0
+                if self.wt.logit_norm_seed0 is not None
+                else self.dw.shared_head_norm_w
+            )
+            k_seed = max(2, self.b0) if self.narrow_topk else 4
+            s0_2l_payload = struct.pack(
+                "<" + "Q" * 33 + "i" * 8 + "fi",
+                int(self.entry_cal_idx_1.sync),
+                int(self.comm_win),
+                int(self.commit_ctrl_dev.data_ptr()),
+                int(self.st["l25_res"].data_ptr()) if "l25_res" in self.st else 0,
+                int(self.st["l51_res"].data_ptr()) if "l51_res" in self.st else 0,
+                int(self.st["target_hidden"].data_ptr()),
+                int(e1.output.data_ptr()),
+                int(e1.bridge[1].data_ptr()),
+                int(self.wt.fc_gamma_l25.data_ptr()),
+                int(self.wt.fc_gamma_l51.data_ptr()),
+                int(self.fc_w_nz.data_ptr()),
+                int(self.fc_in.data_ptr()),
+                int(self.fc_part.data_ptr()),
+                int(self.l79_seed_step_dev.data_ptr()),
+                int(self.l79_layer_pw.data_ptr()),
+                int(self.l79_dense_ws.data_ptr()),
+                int(s0_gamma.data_ptr()),
+                int(self.cal_head_w_q8_nz.data_ptr()),
+                int(self.cal_head_s8.data_ptr()),
+                int(self.seed_rec_buf.data_ptr()),
+                int(self.c2b_act_q.data_ptr()),
+                int(self.c2b_act_s.data_ptr()),
+                int(self.c2b_acc_i32.data_ptr()),
+                int(self.logits_work.data_ptr()),
+                int(self.gather_in.data_ptr()),
+                int(self.gather_out.data_ptr()),
+                int(self.draft_ctrl_dev.data_ptr()),
+                int(self.seed_top_i.data_ptr()),
+                int(self.seed_top_lp.data_ptr()),
+                int(self.prefix_topk_buf.data_ptr()),
+                int(self.draft_indices_buf.data_ptr()),
+                int(self.beam_work.data_ptr()),
+                0,
+                int(self.head_valid_vocab),
+                int(self.head_vocab_start),
+                int(k_seed),
+                int(self.b0),
+                int(self.max_b),
+                int(self.k_sfa),
+                int(self.rank),
+                int(self.world_size),
+                float(self.norm_eps),
+                0,
+            )
+            self.seed0_2l_args_dev = self._alloc_from(
+                torch.frombuffer(bytearray(s0_2l_payload), dtype=torch.uint8), 64
+            )
         torch.npu.synchronize(dev)
 
     def _q8_logits_rollout(self, x):
@@ -1223,9 +1518,14 @@ class CalibratedL78V3Runner:
         import torch
         import torch_npu
 
-        if self.world_size == 16 and self.fn_walk is not None:
+        walk_fn = (
+            self.fn_walk_2l
+            if (self.wt.has_l79 and self.fn_walk_2l is not None)
+            else self.fn_walk
+        )
+        if self.world_size == 16 and walk_fn is not None:
             flushed = self.wt.ops.tilert_get_flushed_stream
-            st = self.fn_walk(
+            st = walk_fn(
                 flushed(),
                 self.sync_addr,
                 self.walk_args_dev.data_ptr(),
@@ -1643,6 +1943,19 @@ class CalibratedL78V3Runner:
             )
             if st_e1 != 0:
                 raise RuntimeError("seed e1 kernel failed")
+            if (
+                self.wt.has_l79
+                and self.seed0_2l_args_dev is not None
+                and self.fn_seed0_2l is not None
+            ):
+                st_s0 = self.fn_seed0_2l(
+                    flushed(),
+                    self.sync_addr,
+                    self.seed0_2l_args_dev.data_ptr(),
+                )
+                if st_s0 != 0:
+                    raise RuntimeError(f"seed0_2l kernel failed: {st_s0}")
+                return
             if self.seed_args_dev is not None and self.fn_set_seed_args is not None:
                 return
         else:
@@ -1840,6 +2153,11 @@ class CalibratedL78V3Runner:
             self.commit_ctrl_dev[47] = self.COMMIT_M + 1
             self.st["target_tokens"][:2].fill_(self.first_token)
             self.st["target_hidden"][:2].copy_(self.prefix.parent_hidden.to(self.dev).expand(2, -1))
+            if self.wt.has_l79:
+                if "l25_res" in self.st:
+                    self.st["l25_res"][:1].zero_()
+                if "l51_res" in self.st:
+                    self.st["l51_res"][:1].zero_()
             self.emit_compact_and_commit_seed(include_compact=False)
             torch.npu.synchronize(self.dev)
 
@@ -2002,6 +2320,11 @@ class CalibratedL78V3Runner:
             self.comm_win = 0
             self._owns_comm_win = False
         self.eshr_steps = []
+        self.l79_eshr_steps = []
+        self.l79_seed_entry = None
+        if getattr(self, "l79_win", None) is not None:
+            self.l79_win.close()
+            self.l79_win = None
         self.entry_cal_idx_1 = None
         self.entry_kv_commit = None
         self.entry_kv_commit_2 = None

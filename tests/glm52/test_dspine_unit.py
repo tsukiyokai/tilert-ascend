@@ -241,3 +241,57 @@ def test_calibrated_l78_v3_folding_and_p2_controls():
     assert folded_hw.shape == (32, h) and torch.all(folded_hw[24:] == 0)
     q8_t, s8 = wt.quantize_head_q8_nz(hw, valid_vocab=24, inv_temp=0.95)
     assert q8_t.shape == (h, 32) and q8_t.dtype == torch.int8 and s8.shape == (32,)
+    assert not wt.has_l79
+
+    shards_2l = []
+    for r in range(8):
+        s_dict = dict(shards[r])
+        s_dict["fc_w"] = torch.randn(2304, h, dtype=torch.bfloat16)
+        s_dict["l79_w_uq_qr"] = torch.randn(2048, 2048, dtype=torch.bfloat16)
+        s_dict["l79_w_uk_t"] = torch.randn(8, 192, 512, dtype=torch.bfloat16)
+        s_dict["l79_w_uv"] = torch.randn(8, 512, 256, dtype=torch.bfloat16)
+        s_dict["l79_w_o"] = torch.randn(2048, h, dtype=torch.bfloat16)
+        s_dict["l79_dense_gu"] = torch.randn(h, 3072, dtype=torch.bfloat16)
+        s_dict["l79_dense_dn"] = torch.randn(1536, h, dtype=torch.bfloat16)
+        shards_2l.append(s_dict)
+    blob_2l = dict(blob)
+    blob_2l.update({
+        "arch": "eagle3_2l_dense79",
+        "inv_temp": 0.95,
+        "fc_gamma_l25": torch.ones(h, dtype=torch.bfloat16),
+        "fc_gamma_l51": torch.ones(h, dtype=torch.bfloat16),
+        "l79_input_gamma": torch.ones(h, dtype=torch.bfloat16),
+        "l79_w_dq": torch.randn(h, 2048, dtype=torch.bfloat16),
+        "l79_q_a_norm": torch.ones(2048, dtype=torch.bfloat16),
+        "l79_w_dkv_kr": torch.randn(h, 576, dtype=torch.bfloat16),
+        "l79_kv_a_norm": torch.ones(512, dtype=torch.bfloat16),
+        "l79_post_gamma": torch.ones(h, dtype=torch.bfloat16),
+        "shards": shards_2l,
+    })
+    wt8 = TpCalibratedL78Weights(blob_2l, 3, torch.device("cpu"), world_size=8)
+    wt16_a = TpCalibratedL78Weights(blob_2l, 6, torch.device("cpu"), world_size=16)
+    wt16_b = TpCalibratedL78Weights(blob_2l, 7, torch.device("cpu"), world_size=16)
+    assert wt8.has_l79 and wt16_a.has_l79 and wt16_b.has_l79
+    assert wt8.fc_w_local.shape == (2304, h)
+    assert wt16_a.fc_w_local.shape == (1152, h) and wt16_b.fc_w_local.shape == (1152, h)
+    x25 = torch.randn(2, 768, dtype=torch.bfloat16)
+    x51 = torch.randn(2, 768, dtype=torch.bfloat16)
+    x77 = torch.randn(2, 768, dtype=torch.bfloat16)
+    ref_fc_f32 = torch.cat([x25, x51, x77], dim=-1).float() @ wt8.fc_w_local.float()
+    split_a_f32 = (
+        torch.cat([x25[:, :384], x51[:, :384], x77[:, :384]], dim=-1).float()
+        @ wt16_a.fc_w_local.float()
+    )
+    split_b_f32 = (
+        torch.cat([x25[:, 384:], x51[:, 384:], x77[:, 384:]], dim=-1).float()
+        @ wt16_b.fc_w_local.float()
+    )
+    assert torch.allclose(ref_fc_f32, split_a_f32 + split_b_f32, atol=1e-3, rtol=1e-4)
+    ref_fc = torch.cat([x25, x51, x77], dim=-1) @ wt8.fc_w_local
+    split_a = torch.cat([x25[:, :384], x51[:, :384], x77[:, :384]], dim=-1) @ wt16_a.fc_w_local
+    split_b = torch.cat([x25[:, 384:], x51[:, 384:], x77[:, 384:]], dim=-1) @ wt16_b.fc_w_local
+    assert torch.allclose(ref_fc.float(), split_a.float() + split_b.float(), atol=1.5, rtol=2e-2)
+    assert wt16_a.l79_w_uq_qr_q8_nz.shape == (2048, 1024)
+    assert wt16_a.l79_w_uk_t.shape == (4, 192, 512)
+    assert wt16_a.l79_w_o_packed.shape == (24, 1024, 256)
+    assert len(wt16_a.l79_dense_packed) == 4 and wt16_a.l79_dense_packed[1].shape == (1536,)

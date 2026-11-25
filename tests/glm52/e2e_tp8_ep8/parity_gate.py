@@ -975,6 +975,7 @@ def verify_speculative_invariants(
                 trace["raw_lps"],
                 width=resolved_width,
                 min_w_act=w_min,
+                max_w_act=w_max,
                 t_base_ms=trace_t_base,
                 c_w_ms=trace_c_w,
             )

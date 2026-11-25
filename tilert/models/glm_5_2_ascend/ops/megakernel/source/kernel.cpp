@@ -245,10 +245,12 @@ __aicore__ inline void RunFusedNextNormFromArena(
     PipeBarrier<PIPE_V>();
     WaitFlag<HardEvent::MTE3_V>(e_m3v_0);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(e_m3v_0);
+#ifndef L78_PLAIN_RMSNORM
     Cast(x1, x_f32, RoundMode::CAST_RINT, 6144);
     PipeBarrier<PIPE_V>();
     Cast(x_f32, x1, RoundMode::CAST_NONE, 6144);
     PipeBarrier<PIPE_V>();
+#endif
 #ifdef K113000_WAVE16_RED2
     if (wave16_layout) {
         WaitFlag<HardEvent::MTE2_V>(e_m2v_gam);
@@ -915,6 +917,19 @@ __aicore__ inline void RunLayer(
         fused_next_norm = true;
     }
 #endif
+#ifdef L78_FUSE_HEAD_NORM
+    if (next_step != nullptr
+        && (next_step->indexed & 2ULL) == 0ULL
+        && communication.window != 0ULL
+        && active_rows >= 1 && active_rows <= 32 && active_rows <= 2 * blocks
+        && next_step->addresses.body.blocks == blocks
+        && next_step->addresses.norm.input == communication.output
+        && next_step->addresses.attention.main_metadata[3] == addresses.attention.main_metadata[3]
+        && next_step->addresses.body.rows == addresses.body.rows
+        && next_step->addresses.norm.codes != 0ULL) {
+        fused_next_norm = true;
+    }
+#endif
     if (out_fused_next_norm != nullptr) {
         *out_fused_next_norm = fused_next_norm;
     }
@@ -1060,7 +1075,11 @@ __aicore__ __attribute__((noinline)) void RunDenseLayer(
     TPipe& pipe, bool indexed, bool pre_normed, const Config& config,
     const Addresses& addresses, const Communication& communication,
     uint64_t tree_mask_gm, const ChainStep* next_step, uint64_t layer_pw,
-    int64_t* prof_acc, uint32_t known_red1_epoch = 0U);
+    int64_t* prof_acc, uint32_t known_red1_epoch = 0U
+#ifdef L78_FUSE_HEAD_NORM
+    , bool skip_norm = false, uint64_t l79_dense_ws_gm = 0ULL
+#endif
+    );
 #endif
 
 #ifndef SKIP_CHAIN_KERNEL
@@ -1686,7 +1705,11 @@ __aicore__ __attribute__((noinline)) void RunDenseLayer(
     TPipe& pipe, bool indexed, bool pre_normed, const Config& config,
     const Addresses& addresses, const Communication& communication,
     uint64_t tree_mask_gm, const ChainStep* next_step, uint64_t layer_pw,
-    int64_t* prof_acc, uint32_t known_red1_epoch)
+    int64_t* prof_acc, uint32_t known_red1_epoch
+#ifdef L78_FUSE_HEAD_NORM
+    , bool skip_norm, uint64_t l79_dense_ws_gm
+#endif
+    )
 {
     using namespace AscendC;
     GlobalTensor<int32_t> q_len_gm;
@@ -1711,6 +1734,9 @@ __aicore__ __attribute__((noinline)) void RunDenseLayer(
     const uint64_t dn_s_ptr = dw_gm.GetValue(3);
 
     int64_t ts0 = GetSystemCycle();
+#ifdef L78_FUSE_HEAD_NORM
+    if (!skip_norm) {
+#endif
     if (pre_normed) {
         if ASCEND_IS_AIV {
             const int64_t vector = GetBlockIdx();
@@ -1756,6 +1782,9 @@ __aicore__ __attribute__((noinline)) void RunDenseLayer(
             nullptr, (__gm__ int8_t*)norm.codes,
             (__gm__ float*)norm.scales, active_rows, blocks, config.input_epsilon);
     }
+#ifdef L78_FUSE_HEAD_NORM
+    }
+#endif
     int64_t ts1 = GetSystemCycle();
 
     __gm__ int64_t* attn_prof_ptr = (prof_acc != nullptr)
@@ -1842,12 +1871,29 @@ __aicore__ __attribute__((noinline)) void RunDenseLayer(
     int64_t ts4 = GetSystemCycle();
 
     const int64_t dense_cap = (active_rows <= 16) ? 16 : 32;
+#ifdef L78_FUSE_HEAD_NORM
+    __gm__ uint8_t* gp_base = (l79_dense_ws_gm != 0ULL)
+        ? reinterpret_cast<__gm__ uint8_t*>(l79_dense_ws_gm)
+        : (__gm__ uint8_t*)addresses.body.scratch[routed_int4::kGateProduct];
+    __gm__ int32_t* gu_accum = reinterpret_cast<__gm__ int32_t*>(gp_base);
+    __gm__ int8_t* mid_i8 = reinterpret_cast<__gm__ int8_t*>(
+        gp_base + ((l79_dense_ws_gm != 0ULL) ? 131072ULL : 524288ULL));
+    __gm__ float* mid_scale = reinterpret_cast<__gm__ float*>(
+        gp_base + ((l79_dense_ws_gm != 0ULL) ? 196608ULL : 589824ULL));
+    __gm__ int32_t* dn_accum = (l79_dense_ws_gm != 0ULL)
+        ? reinterpret_cast<__gm__ int32_t*>(gp_base + 262144ULL)
+        : (__gm__ int32_t*)addresses.body.scratch[routed_int4::kDownProduct];
+    __gm__ bfloat16_t* dense_partial = (l79_dense_ws_gm != 0ULL)
+        ? reinterpret_cast<__gm__ bfloat16_t*>(gp_base + 655360ULL)
+        : (__gm__ bfloat16_t*)addresses.body.scratch[routed_int4::kRouteOutput];
+#else
     __gm__ uint8_t* gp_base = (__gm__ uint8_t*)addresses.body.scratch[routed_int4::kGateProduct];
     __gm__ int32_t* gu_accum = reinterpret_cast<__gm__ int32_t*>(gp_base);
     __gm__ int8_t* mid_i8 = reinterpret_cast<__gm__ int8_t*>(gp_base + 524288ULL);
     __gm__ float* mid_scale = reinterpret_cast<__gm__ float*>(gp_base + 589824ULL);
     __gm__ int32_t* dn_accum = (__gm__ int32_t*)addresses.body.scratch[routed_int4::kDownProduct];
     __gm__ bfloat16_t* dense_partial = (__gm__ bfloat16_t*)addresses.body.scratch[routed_int4::kRouteOutput];
+#endif
 
     if ASCEND_IS_AIC {
         DirectDenseGateUp24Aic(pipe, gu_in_i8, (__gm__ int8_t*)gu_w_ptr, gu_accum, active_rows);

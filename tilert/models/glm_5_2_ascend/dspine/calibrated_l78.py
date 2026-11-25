@@ -13,7 +13,12 @@ import torch
 from torch import nn
 
 from ..ops.build_megakernel import UNSET_L78_MACROS, effective_tree_digest
-from ..weights import pack_output_weights, pack_shared_weights, pack_value_weights
+from ..weights import (
+    _pack_dense_mlp_weights,
+    pack_output_weights,
+    pack_shared_weights,
+    pack_value_weights,
+)
 from .build_dspine_ops import DSPINE_WALK_SHARED_CPP, build_dspine_ops
 
 try:
@@ -545,6 +550,145 @@ class TpCalibratedL78Weights:
         )
 
         self.m_head_f32 = ckpt_blob["m_head_f32"].to(dtype=torch.float32).contiguous()
+
+        self.arch = str(ckpt_blob.get("arch", ""))
+        self.inv_temp = float(ckpt_blob.get("inv_temp", 0.95))
+        self.has_l79 = self.arch == "eagle3_2l_dense79" and "fc_w" in sh
+
+        self.fc_gamma_l25 = None
+        self.fc_gamma_l51 = None
+        self.fc_w_local = None
+        self.l79_input_gamma = None
+        self.l79_q_a_norm = None
+        self.l79_kv_a_norm = None
+        self.l79_post_gamma = None
+        self.l79_w_dq_q8_nz = None
+        self.l79_w_dq_scale = None
+        self.l79_w_dkv_kr_q8_nz = None
+        self.l79_w_dkv_kr_scale = None
+        self.l79_w_uq_qr_q8_nz = None
+        self.l79_w_uq_qr_scale = None
+        self.l79_w_uk_t = None
+        self.l79_w_uv_packed = None
+        self.l79_w_o_packed = None
+        self.l79_w_o_scale = None
+        self.l79_dense_packed = None
+
+        if self.has_l79:
+            def _to_nz_i8(t_cpu: torch.Tensor) -> torch.Tensor:
+                t_dev = t_cpu.to(device=dev).contiguous()
+                if torch_npu is not None and dev.type == "npu":
+                    torch.npu.config.allow_internal_format = True
+                    t_dev = torch_npu.npu_format_cast(t_dev, 29)
+                return t_dev
+
+            def _split_fc(t: torch.Tensor) -> torch.Tensor:
+                if sub < 0:
+                    return t
+                a = sub * 384
+                b = a + 384
+                return torch.cat(
+                    (t[a:b, :], t[768 + a : 768 + b, :], t[1536 + a : 1536 + b, :]),
+                    dim=0,
+                )
+
+            def _split_dense_gu(t: torch.Tensor) -> torch.Tensor:
+                if sub < 0:
+                    return t
+                a = sub * 768
+                b = a + 768
+                return torch.cat((t[:, a:b], t[:, 1536 + a : 1536 + b]), dim=1)
+
+            self.fc_gamma_l25 = (
+                ckpt_blob["fc_gamma_l25"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+            self.fc_gamma_l51 = (
+                ckpt_blob["fc_gamma_l51"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+            self.fc_w_local = (
+                _split_fc(sh["fc_w"]).to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+
+            self.l79_input_gamma = (
+                ckpt_blob["l79_input_gamma"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+            self.l79_q_a_norm = (
+                ckpt_blob["l79_q_a_norm"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+            self.l79_kv_a_norm = (
+                ckpt_blob["l79_kv_a_norm"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+            self.l79_post_gamma = (
+                ckpt_blob["l79_post_gamma"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            )
+
+            dq_q8, dq_s = quantize_linear_col_i8(ckpt_blob["l79_w_dq"].to(torch.float32))
+            self.l79_w_dq_q8_nz = _to_nz_i8(dq_q8)
+            self.l79_w_dq_scale = (
+                dq_s.view(1, 2048).to(device=dev, dtype=torch.float32).contiguous()
+            )
+
+            dkv_q8, dkv_s = quantize_linear_col_i8(ckpt_blob["l79_w_dkv_kr"].to(torch.float32))
+            self.l79_w_dkv_kr_q8_nz = _to_nz_i8(dkv_q8)
+            self.l79_w_dkv_kr_scale = (
+                dkv_s.view(1, 576).to(device=dev, dtype=torch.float32).contiguous()
+            )
+
+            l79_uq_raw = (
+                sh["l79_w_uq_qr"][:, sub * 1024 : (sub + 1) * 1024]
+                if sub >= 0
+                else sh["l79_w_uq_qr"]
+            )
+            uq_q8, uq_s = quantize_linear_col_i8(l79_uq_raw.to(torch.float32))
+            self.l79_w_uq_qr_q8_nz = _to_nz_i8(uq_q8)
+            self.l79_w_uq_qr_scale = (
+                uq_s.view(1, heads * 256).to(device=dev, dtype=torch.float32).contiguous()
+            )
+
+            l79_uk_raw = sh["l79_w_uk_t"][sub * 4 : (sub + 1) * 4] if sub >= 0 else sh["l79_w_uk_t"]
+            l79_uv_raw = sh["l79_w_uv"][sub * 4 : (sub + 1) * 4] if sub >= 0 else sh["l79_w_uv"]
+            self.l79_w_uk_t = l79_uk_raw.to(device=dev, dtype=torch.bfloat16).contiguous()
+            l79_uv_p = (
+                pack_value_weights(l79_uv_raw.to(torch.bfloat16).cpu())
+                .view(16, 512, uv_n16, 16)
+                .permute(0, 2, 1, 3)
+                .contiguous()
+                .view(16, 512, uv_tile)
+            )
+            self.l79_w_uv_packed = l79_uv_p.to(device=dev, dtype=torch.bfloat16).contiguous()
+
+            l79_wo_raw = (
+                sh["l79_w_o"][sub * 1024 : (sub + 1) * 1024, :] if sub >= 0 else sh["l79_w_o"]
+            )
+            wo_q8, wo_s = quantize_linear_col_i8(l79_wo_raw.to(torch.float32))
+            o_in = heads * 256
+            wo_p = (
+                pack_output_weights(wo_q8)
+                .view(24, o_in, 8, 32)
+                .permute(0, 2, 1, 3)
+                .contiguous()
+                .view(24, o_in, 256)
+            )
+            self.l79_w_o_packed = wo_p.to(device=dev).contiguous()
+            self.l79_w_o_scale = wo_s.reshape(6144).to(device=dev, dtype=torch.float32).contiguous()
+
+            gu_raw = _split_dense_gu(sh["l79_dense_gu"])
+            dn_raw = (
+                sh["l79_dense_dn"][sub * 768 : (sub + 1) * 768, :]
+                if sub >= 0
+                else sh["l79_dense_dn"]
+            )
+            gu_q8, gu_s = quantize_linear_col_i8(gu_raw.to(torch.float32))
+            dn_q8, dn_s = quantize_linear_col_i8(dn_raw.to(torch.float32))
+            p_gu, s_gu_f, p_dn, s_dn_f = _pack_dense_mlp_weights(
+                gu_q8, gu_s, dn_q8, dn_s, world_size=self.world_size
+            )
+            self.l79_dense_packed = [
+                p_gu.to(device=dev).contiguous(),
+                s_gu_f.to(device=dev, dtype=torch.float32).contiguous(),
+                p_dn.to(device=dev).contiguous(),
+                s_dn_f.to(device=dev, dtype=torch.float32).contiguous(),
+            ]
 
     def fold_routed_weights(self, orig_routed: list[torch.Tensor]) -> list[torch.Tensor]:
         if self.cal_routed_w13_mul is None or self.cal_routed_w2_mul is None:
@@ -1413,8 +1557,26 @@ struct DraftWalkArgs {
     float log_p_stop;
     int32_t step_m_rows[32];
     int32_t step_k_top[32];
+    uint64_t l79_walk_steps_gm;
+    uint64_t l79_layer_pw;
+    uint64_t l79_draft_indices_buf_gm;
+    uint64_t l79_dense_ws_gm;
+    uint64_t head_vocab_lut_gm;
+    uint64_t reserved_2l_gm;
 };
-static_assert(sizeof(DraftWalkArgs) == 2304, "DraftWalkArgs ABI mismatch");
+static_assert(sizeof(DraftWalkArgs) == 2352, "DraftWalkArgs ABI mismatch");
+
+#ifdef K11220_DENSE78_COLD
+__aicore__ __attribute__((noinline)) void RunDenseLayer(
+    TPipe& pipe, bool indexed, bool pre_normed, const Config& config,
+    const Addresses& addresses, const Communication& communication,
+    uint64_t tree_mask_gm, const ChainStep* next_step, uint64_t layer_pw,
+    int64_t* prof_acc, uint32_t known_red1_epoch
+#ifdef L78_FUSE_HEAD_NORM
+    , bool skip_norm, uint64_t l79_dense_ws_gm
+#endif
+    );
+#endif
 
 __aicore__ __attribute__((noinline)) void CubeMm1(
     AscendC::TPipe& pipe, uint64_t a_gm_addr, uint64_t b_nz_gm_addr, uint64_t c_gm_addr,
@@ -1676,13 +1838,10 @@ __aicore__ inline void CubeMm2(
     }
 }
 
-template <int Ver = KERNEL_VER>
-__global__ __mix__(1, 2) __schedmode__(1) __aicore__
-void DraftWalkKernel(
+template <bool kHasL79>
+__aicore__ inline void DraftWalkImpl(
     uint64_t sync_base, uint64_t walk_args_gm, uint64_t walk_steps_gm, int32_t step_count)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    InitSocState();
     SetSyncBaseAddr(sync_base);
     dspine_shared::DcciRange(walk_args_gm, static_cast<int32_t>(sizeof(DraftWalkArgs)));
     dspine_shared::DcciRange(
@@ -1693,15 +1852,34 @@ void DraftWalkKernel(
         return;
     }
     const ChainStep* steps = reinterpret_cast<const ChainStep*>(walk_steps_gm);
+    const ChainStep* l79_steps = (kHasL79 && args.l79_walk_steps_gm != 0ULL)
+        ? reinterpret_cast<const ChainStep*>(args.l79_walk_steps_gm)
+        : nullptr;
+    if constexpr (kHasL79) {
+        if (l79_steps != nullptr) {
+            dspine_shared::DcciRange(
+                args.l79_walk_steps_gm, static_cast<int32_t>(sizeof(ChainStep)) * step_count);
+        }
+    }
+    const bool has_l79 = kHasL79 && (l79_steps != nullptr);
     uint64_t cur_sync = sync_base;
     uint32_t win_seq = 0U;
     const uint64_t init_l78_win = steps[0].communication.window;
+    const uint64_t init_l79_win =
+        (kHasL79 && has_l79) ? l79_steps[0].communication.window : 0ULL;
     uint32_t l78_epoch = 0U;
+    uint32_t l79_epoch = 0U;
     if ASCEND_IS_AIV {
         win_seq = dspine_shared::DspineReadSeq(args.comm_win_gm);
         if (init_l78_win != 0ULL) {
             l78_epoch = whole_layer_tree::ReadCommunicationEpoch(
                 reinterpret_cast<__gm__ uint8_t*>(init_l78_win));
+        }
+        if constexpr (kHasL79) {
+            if (init_l79_win != 0ULL) {
+                l79_epoch = whole_layer_tree::ReadCommunicationEpoch(
+                    reinterpret_cast<__gm__ uint8_t*>(init_l79_win));
+            }
         }
     }
     TPipe pipe;
@@ -1719,7 +1897,10 @@ void DraftWalkKernel(
         step0.addresses.attention.main_metadata[1],
         step0.addresses.attention.main_metadata[2],
         step0.addresses.attention.main_metadata[4],
-        args.beam_work_gm, true, -1.0e30F, 2, 16, false);
+        args.beam_work_gm, true, -1.0e30F, 2, 16, false,
+        has_l79 ? args.l79_draft_indices_buf_gm : 0ULL,
+        has_l79 ? l79_steps[0].addresses.attention.main_metadata[2] : 0ULL,
+        has_l79 ? l79_steps[0].addresses.attention.main_metadata[4] : 0ULL);
     if ASCEND_IS_AIV {
         pipe.Reset();
     }
@@ -1854,19 +2035,47 @@ void DraftWalkKernel(
             l78_epoch += 3U;
         }
 #ifdef L78_FUSE_HEAD_NORM
+        const ChainStep* l78_next = has_l79 ? &l79_steps[s] : nullptr;
+        const uint64_t l78_hg = has_l79 ? 0ULL : args.logit_norm_step_gm[s_idx];
         RunLayer(
             pipe, false, step.config, step.addresses, step.communication,
-            false, 0ULL, nullptr, 0ULL, nullptr, nullptr, false, nullptr, -1, eff,
+            false, 0ULL, l78_next, 0ULL, nullptr, nullptr, false, nullptr, -1, eff,
             0ULL, false, nullptr, step_red1_ep,
-            args.logit_norm_step_gm[s_idx], args.c2b_recs_out_gm,
-            args.c2b_act_q_gm, args.c2b_act_s_gm,
+            l78_hg,
+            has_l79 ? 0ULL : args.c2b_recs_out_gm,
+            has_l79 ? 0ULL : args.c2b_act_q_gm,
+            has_l79 ? 0ULL : args.c2b_act_s_gm,
             0ULL, 0ULL, 0, 0ULL, 0U);
-        const bool skip_head_stage1 = (eff >= 1 && eff <= 4);
+#ifdef K11220_DENSE78_COLD
+        if constexpr (kHasL79) {
+            if (has_l79) {
+                const ChainStep& l79_step = l79_steps[s];
+                if (l79_step.sync != cur_sync) {
+                    SetSyncBaseAddr(l79_step.sync);
+                    cur_sync = l79_step.sync;
+                }
+                uint32_t l79_red1_ep = 0U;
+                if ASCEND_IS_AIV {
+                    if (init_l79_win != 0ULL && l79_step.communication.window == init_l79_win) {
+                        l79_red1_ep = l79_epoch + 1U;
+                    }
+                    l79_epoch += 2U;
+                }
+                RunDenseLayer(
+                    pipe, false, false, l79_step.config, l79_step.addresses, l79_step.communication,
+                    0ULL, nullptr, args.l79_layer_pw, nullptr, l79_red1_ep,
+                    true, args.l79_dense_ws_gm);
+            }
+        }
+#endif
+        const ChainStep& head_step = has_l79 ? l79_steps[s] : step;
+        const bool skip_head_stage1 = (!has_l79 && eff >= 1 && eff <= 4);
 #else
         RunLayer(
             pipe, false, step.config, step.addresses, step.communication,
             false, 0ULL, nullptr, 0ULL, nullptr, nullptr, false, nullptr, -1, eff,
             0ULL, false, nullptr, step_red1_ep);
+        const ChainStep& head_step = step;
         const bool skip_head_stage1 = false;
 #endif
         dspine_shared::Publish();
@@ -1880,18 +2089,19 @@ void DraftWalkKernel(
             ++win_seq;
         }
         dspine_shared::RunDraftHeadTopk(
-            pipe, 0ULL, step.addresses.bridge[1], step.communication.output,
+            pipe, 0ULL, head_step.addresses.bridge[1], head_step.communication.output,
             args.logit_norm_step_gm[s_idx], args.cal_head_w_q8_nz_gm, args.cal_head_s8_gm,
             args.c2b_recs_out_gm, args.c2b_act_q_gm, args.c2b_act_s_gm, args.c2b_acc_i32_gm,
             args.logits_work_gm, args.gather_in_gm, args.gather_out_gm, args.comm_win_gm,
             eff, args.head_valid_vocab, args.head_vocab_start,
             args.step_k_top[s], args.rank, args.world_size, args.norm_eps, win_seq,
-            skip_head_stage1);
+            skip_head_stage1, args.head_vocab_lut_gm);
 
         const int32_t d = s + 1;
         const int32_t m_rows = args.step_m_rows[s];
+        const int32_t nxt_s = (s + 1 < step_count) ? (s + 1) : s;
         const int32_t nxt_b = (s + 1 < step_count) ? args.step_m_rows[s + 1] : 0;
-        const ChainStep& step_nxt = (s + 1 < step_count) ? steps[s + 1] : step;
+        const ChainStep& step_nxt = steps[nxt_s];
         const bool prefix_tail_only = (d + 1 <= 64 && nxt_b <= args.b0);
         dspine_shared::RunBeamStepV3(
             pipe, d, m_rows, m_rows, args.step_k_top[s], nxt_b, 0, args.k_sfa, slot_cur,
@@ -1908,7 +2118,10 @@ void DraftWalkKernel(
             step_nxt.addresses.attention.main_metadata[2],
             step_nxt.addresses.attention.main_metadata[4],
             args.beam_work_gm, true, args.log_p_stop, args.min_stop_step, args.width,
-            prefix_tail_only);
+            prefix_tail_only,
+            has_l79 ? args.l79_draft_indices_buf_gm : 0ULL,
+            has_l79 ? l79_steps[nxt_s].addresses.attention.main_metadata[2] : 0ULL,
+            has_l79 ? l79_steps[nxt_s].addresses.attention.main_metadata[4] : 0ULL);
         if ASCEND_IS_AIV {
             pipe.Reset();
         }
@@ -1938,6 +2151,28 @@ void DraftWalkKernel(
         dspine_shared::Publish();
     }
 }
+
+template <int Ver = KERNEL_VER>
+__global__ __mix__(1, 2) __schedmode__(1) __aicore__
+void DraftWalkKernel(
+    uint64_t sync_base, uint64_t walk_args_gm, uint64_t walk_steps_gm, int32_t step_count)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    InitSocState();
+    DraftWalkImpl<false>(sync_base, walk_args_gm, walk_steps_gm, step_count);
+}
+
+#ifdef K11220_DENSE78_COLD
+template <int Ver = KERNEL_VER>
+__global__ __mix__(1, 2) __schedmode__(1) __aicore__
+void DraftWalk2LKernel(
+    uint64_t sync_base, uint64_t walk_args_gm, uint64_t walk_steps_gm, int32_t step_count)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    InitSocState();
+    DraftWalkImpl<true>(sync_base, walk_args_gm, walk_steps_gm, step_count);
+}
+#endif
 """
 
 _DRAFT_WALK_HOST_SNIPPET = """
@@ -1962,6 +2197,428 @@ extern "C" int layer_tp_tree_draft_walk_launch(
     }
     layer_tp_tree_chain::DraftWalkKernel<<<24, nullptr, stream>>>(
         sync_base, walk_args_gm, reinterpret_cast<uint64_t>(steps_device), step_count);
+    return 0;
+}
+
+#ifdef K11220_DENSE78_COLD
+extern "C" int layer_tp_tree_draft_walk_2l_launch(
+    void* stream, uint64_t sync_base, uint64_t walk_args_gm,
+    const layer_tp_tree_chain::ChainStep* steps_host,
+    const void* steps_device, int32_t step_count)
+{
+    if (sync_base == 0ULL || walk_args_gm == 0ULL || (walk_args_gm % 64ULL) != 0ULL ||
+        steps_host == nullptr || steps_device == nullptr ||
+        (reinterpret_cast<uintptr_t>(steps_device) % 64ULL) != 0ULL ||
+        step_count <= 0 || step_count > 32) {
+        return -1;
+    }
+    for (int32_t i = 0; i < step_count; ++i) {
+        const auto& s = steps_host[i];
+        if (s.sync == 0ULL || s.addresses.body.blocks != 24 ||
+            s.addresses.shared_topk == 0ULL ||
+            !layer_tp_tree_chain::Valid(s.config, s.addresses, s.communication)) {
+            return -1;
+        }
+    }
+    layer_tp_tree_chain::DraftWalk2LKernel<<<24, nullptr, stream>>>(
+        sync_base, walk_args_gm, reinterpret_cast<uint64_t>(steps_device), step_count);
+    return 0;
+}
+#endif
+"""
+
+_SEED0_2L_DEVICE_SNIPPET = """
+struct Seed02LArgs {
+    uint64_t sync_addr;
+    uint64_t comm_win_gm;
+    uint64_t commit_ctrl_gm;
+    uint64_t l25_res_gm;
+    uint64_t l51_res_gm;
+    uint64_t target_hidden_gm;
+    uint64_t e1_out_gm;
+    uint64_t e1_bridge1_gm;
+    uint64_t fc_gamma_l25_gm;
+    uint64_t fc_gamma_l51_gm;
+    uint64_t fc_w_nz_gm;
+    uint64_t fc_in_gm;
+    uint64_t fc_part_gm;
+    uint64_t l79_seed_step_gm;
+    uint64_t l79_layer_pw;
+    uint64_t l79_dense_ws_gm;
+    uint64_t s0_gamma_gm;
+    uint64_t cal_head_w_q8_nz_gm;
+    uint64_t cal_head_s8_gm;
+    uint64_t seed_rec_buf_gm;
+    uint64_t c2b_act_q_gm;
+    uint64_t c2b_act_s_gm;
+    uint64_t c2b_acc_i32_gm;
+    uint64_t logits_work_gm;
+    uint64_t gather_in_gm;
+    uint64_t gather_out_gm;
+    uint64_t draft_ctrl_gm;
+    uint64_t seed_top_i_gm;
+    uint64_t seed_top_lp_gm;
+    uint64_t prefix_topk_gm;
+    uint64_t indices_buf_gm;
+    uint64_t beam_work_gm;
+    uint64_t head_vocab_lut_gm;
+    int32_t head_valid_vocab;
+    int32_t head_vocab_start;
+    int32_t k_seed;
+    int32_t b0;
+    int32_t max_b;
+    int32_t k_sfa;
+    int32_t rank;
+    int32_t world_size;
+    float norm_eps;
+    int32_t reserved0;
+};
+static_assert(sizeof(Seed02LArgs) == 304, "Seed02LArgs ABI mismatch");
+
+__aicore__ __attribute__((noinline)) void CubeFc3l(
+    AscendC::TPipe& pipe, uint64_t a_gm_addr, uint64_t b_nz_gm_addr, uint64_t c_gm_addr,
+    int32_t eff)
+{
+    if ASCEND_IS_AIC {
+        constexpr int32_t kTotal = 1152;
+        constexpr int32_t KInner = 128;
+        constexpr int32_t NSub = 64;
+        constexpr int32_t kSteps = kTotal / KInner;
+        constexpr int32_t k16 = KInner / 16;
+        constexpr int32_t kAicCols = 256;
+        constexpr int32_t kNChunks = kAicCols / NSub;
+        constexpr int32_t kN1 = NSub / 16;
+        constexpr int32_t kBChunk = NSub * KInner;
+
+        AscendC::TBuf<AscendC::TPosition::A1> a_stage;
+        AscendC::TBuf<AscendC::TPosition::B1> b_stage;
+        AscendC::TBuf<AscendC::TPosition::A2> a_op;
+        AscendC::TBuf<AscendC::TPosition::B2> b_op;
+        AscendC::TBuf<AscendC::TPosition::CO1> c_acc;
+        pipe.InitBuffer(a_stage, 16 * kTotal * sizeof(bfloat16_t));
+        pipe.InitBuffer(b_stage, 2 * kBChunk * sizeof(bfloat16_t));
+        pipe.InitBuffer(a_op, 16 * kTotal * sizeof(bfloat16_t));
+        pipe.InitBuffer(b_op, 2 * kBChunk * sizeof(bfloat16_t));
+        pipe.InitBuffer(c_acc, 16 * kAicCols * sizeof(float));
+
+        auto a_l1 = a_stage.Get<bfloat16_t>();
+        auto b_l1 = b_stage.Get<bfloat16_t>();
+        auto a_l0 = a_op.Get<bfloat16_t>();
+        auto b_l0 = b_op.Get<bfloat16_t>();
+        auto c_l0 = c_acc.Get<float>();
+
+        AscendC::GlobalTensor<bfloat16_t> a_gm, b_gm, c_gm;
+        a_gm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t*>(a_gm_addr), eff * kTotal);
+        b_gm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t*>(b_nz_gm_addr),
+            24 * kSteps * kNChunks * kBChunk);
+        c_gm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t*>(c_gm_addr), eff * 6144);
+
+        const int32_t cid = AscendC::GetBlockIdx();
+        if (cid < 24) {
+            AscendC::Nd2NzParams copy_a{};
+            copy_a.ndNum = 1;
+            copy_a.nValue = eff;
+            copy_a.dValue = kTotal;
+            copy_a.srcDValue = kTotal;
+            copy_a.dstNzC0Stride = 16;
+            copy_a.dstNzNStride = 1;
+            AscendC::DataCopy(a_l1, a_gm, copy_a);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+
+            AscendC::LoadData2DParams load_a{};
+            load_a.repeatTimes = kTotal / 16;
+            load_a.srcStride = 1;
+            load_a.ifTranspose = false;
+            AscendC::LoadData(a_l0, a_l1, load_a);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID2);
+
+            AscendC::LoadData2DParams load_b{};
+            load_b.repeatTimes = kN1 * k16;
+            load_b.srcStride = 1;
+            load_b.ifTranspose = false;
+
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+            for (int32_t kc = 0; kc < kSteps; ++kc) {
+                for (int32_t nt = 0; nt < kNChunks; ++nt) {
+                    const int32_t step_idx = kc * kNChunks + nt;
+                    const int32_t buf = step_idx & 1;
+                    const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
+                    const int64_t b_off =
+                        (static_cast<int64_t>(cid * kSteps + kc) * kNChunks + nt) * kBChunk;
+
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    AscendC::DataCopy(b_l1[buf * kBChunk], b_gm[b_off], kBChunk);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev);
+                    AscendC::LoadData(b_l0[buf * kBChunk], b_l1[buf * kBChunk], load_b);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev);
+
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev);
+                    AscendC::MmadParams mad{};
+                    mad.m = 16;
+                    mad.n = NSub;
+                    mad.k = KInner;
+                    mad.cmatrixInitVal = (kc == 0);
+                    mad.cmatrixSource = false;
+                    AscendC::Mmad(
+                        c_l0[nt * 16 * NSub],
+                        a_l0[kc * k16 * 256],
+                        b_l0[buf * kBChunk],
+                        mad);
+                    AscendC::PipeBarrier<PIPE_M>();
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(ev);
+                }
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+
+            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+            AscendC::FixpipeParamsV220 store{};
+            store.nSize = kAicCols;
+            store.mSize = eff;
+            store.srcStride = 16;
+            store.dstStride = 6144;
+            store.ndNum = 1;
+            store.quantPre = QuantMode_t::F322BF16;
+            AscendC::Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(
+                c_gm[cid * kAicCols], c_l0, store);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        pipe.Reset();
+    }
+}
+
+template <int Ver = KERNEL_VER>
+__global__ __mix__(1, 2) __schedmode__(1) __aicore__
+void Seed0L79Kernel(uint64_t sync_base, uint64_t seed0_2l_args_gm)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    InitSocState();
+    SetSyncBaseAddr(sync_base);
+    dspine_shared::DcciRange(seed0_2l_args_gm, static_cast<int32_t>(sizeof(Seed02LArgs)));
+    const Seed02LArgs& args = *reinterpret_cast<const Seed02LArgs*>(seed0_2l_args_gm);
+    dspine_shared::DcciRange(args.l79_seed_step_gm, static_cast<int32_t>(sizeof(ChainStep)));
+    const ChainStep& l79_step = *reinterpret_cast<const ChainStep*>(args.l79_seed_step_gm);
+    dspine_shared::DcciRange(l79_step.addresses.attention.main_metadata[3], 64);
+    if (*reinterpret_cast<__gm__ const int32_t*>(
+            l79_step.addresses.attention.main_metadata[3]) <= 0) {
+        return;
+    }
+
+    TPipe pipe;
+    if ASCEND_IS_AIV {
+        const int32_t aiv = AscendC::GetBlockIdx();
+        dspine_shared::DcciRange(args.commit_ctrl_gm, 96 * 8);
+        const __gm__ int64_t* cmt = reinterpret_cast<__gm__ const int64_t*>(args.commit_ctrl_gm);
+        int32_t rid = 0;
+        if (cmt[46] != 0) {
+            const int32_t cnt2 = static_cast<int32_t>(cmt[48 + 1]);
+            rid = (cnt2 > 0) ? static_cast<int32_t>(cmt[48 + 3 + cnt2 - 1]) : 0;
+        } else {
+            const int32_t cnt1 = static_cast<int32_t>(cmt[1]);
+            rid = (cnt1 > 0) ? static_cast<int32_t>(cmt[3 + cnt1 - 1]) : 0;
+        }
+        if (rid < 0) {
+            rid = 0;
+        }
+        const int32_t fc_slice = 6144 / args.world_size;
+        const int64_t row_off = static_cast<int64_t>(rid) * 6144LL;
+        if (aiv == 0 || aiv == 1) {
+            constexpr int32_t kHidden = 6144;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> b_f32, b_bf;
+            pipe.InitBuffer(b_f32, 3 * kHidden * 4);
+            pipe.InitBuffer(b_bf, 2 * kHidden * 2);
+            auto ub_f32 = b_f32.Get<float>();
+            auto ub_x = ub_f32[0];
+            auto ub_sq = ub_f32[kHidden];
+            auto ub_tmp = ub_f32[2 * kHidden];
+            auto ub_bf = b_bf.Get<bfloat16_t>();
+            auto ub_in = ub_bf[0];
+            auto ub_g = ub_bf[kHidden];
+
+            AscendC::GlobalTensor<bfloat16_t> g_in, g_g, g_out;
+            g_in.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(
+                    (aiv == 0) ? args.l25_res_gm : args.l51_res_gm) + row_off,
+                kHidden);
+            g_g.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(
+                    (aiv == 0) ? args.fc_gamma_l25_gm : args.fc_gamma_l51_gm),
+                kHidden);
+            g_out.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(args.fc_in_gm) + aiv * fc_slice,
+                fc_slice);
+            AscendC::DataCopy(ub_in, g_in, kHidden);
+            AscendC::DataCopy(ub_g, g_g, kHidden);
+            dspine_shared::Fence<AscendC::HardEvent::MTE2_V>();
+
+            AscendC::Cast(ub_x, ub_in, AscendC::RoundMode::CAST_NONE, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(ub_sq, ub_x, ub_x, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(ub_sq, ub_sq, ub_sq[4096], 2048);
+            AscendC::PipeBarrier<PIPE_V>();
+            for (int32_t s = 2048; s >= 64; s >>= 1) {
+                AscendC::Add(ub_sq, ub_sq, ub_sq[s], s);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::AscendCUtils::SetMask<float>(64);
+            AscendC::WholeReduceSum<float, false>(ub_sq, ub_sq, MASK_PLACEHOLDER, 1, 0, 1, 0);
+            dspine_shared::Fence<AscendC::HardEvent::V_S>();
+            const float rstd = 1.0F / sqrt(
+                ub_sq.GetValue(0) * (1.0F / static_cast<float>(kHidden)) + args.norm_eps);
+            dspine_shared::Fence<AscendC::HardEvent::S_V>();
+            AscendC::Muls(ub_x, ub_x, rstd, kHidden);
+            AscendC::Cast(ub_tmp, ub_g, AscendC::RoundMode::CAST_NONE, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(ub_x, ub_x, ub_tmp, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(ub_in, ub_x, AscendC::RoundMode::CAST_RINT, kHidden);
+            dspine_shared::Fence<AscendC::HardEvent::V_MTE3>();
+            AscendC::DataCopy(g_out, ub_in[args.rank * fc_slice], fc_slice);
+            dspine_shared::Fence<AscendC::HardEvent::MTE3_S>();
+        } else if (aiv == 2) {
+            AscendC::TBuf<AscendC::TPosition::VECCALC> b_sl;
+            pipe.InitBuffer(b_sl, fc_slice * 2);
+            auto ub_sl = b_sl.Get<bfloat16_t>();
+            AscendC::GlobalTensor<bfloat16_t> g_src, g_dst;
+            g_src.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(args.target_hidden_gm)
+                    + row_off + args.rank * fc_slice,
+                fc_slice);
+            g_dst.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(args.fc_in_gm) + 2 * fc_slice,
+                fc_slice);
+            AscendC::DataCopy(ub_sl, g_src, fc_slice);
+            dspine_shared::Fence<AscendC::HardEvent::MTE2_MTE3>();
+            AscendC::DataCopy(g_dst, ub_sl, fc_slice);
+            dspine_shared::Fence<AscendC::HardEvent::MTE3_S>();
+        } else if (aiv == 3) {
+            constexpr int32_t kHidden = 6144;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> b_f32, b_bf;
+            pipe.InitBuffer(b_f32, 2 * kHidden * 4);
+            pipe.InitBuffer(b_bf, 2 * kHidden * 2);
+            auto ub_f32 = b_f32.Get<float>();
+            auto ub_a = ub_f32[0];
+            auto ub_b = ub_f32[kHidden];
+            auto ub_bf = b_bf.Get<bfloat16_t>();
+            auto ub_ea = ub_bf[0];
+            auto ub_eb = ub_bf[kHidden];
+            AscendC::GlobalTensor<bfloat16_t> g_ea, g_eb, g_res;
+            g_ea.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(args.e1_out_gm), kHidden);
+            g_eb.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(args.e1_bridge1_gm), kHidden);
+            g_res.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(l79_step.addresses.norm.residual), kHidden);
+            AscendC::DataCopy(ub_ea, g_ea, kHidden);
+            AscendC::DataCopy(ub_eb, g_eb, kHidden);
+            dspine_shared::Fence<AscendC::HardEvent::MTE2_V>();
+            AscendC::Cast(ub_a, ub_ea, AscendC::RoundMode::CAST_NONE, kHidden);
+            AscendC::Cast(ub_b, ub_eb, AscendC::RoundMode::CAST_NONE, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(ub_a, ub_a, ub_b, kHidden);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(ub_ea, ub_a, AscendC::RoundMode::CAST_RINT, kHidden);
+            dspine_shared::Fence<AscendC::HardEvent::V_MTE3>();
+            AscendC::DataCopy(g_res, ub_ea, kHidden);
+            dspine_shared::Fence<AscendC::HardEvent::MTE3_S>();
+        }
+        dspine_shared::Publish();
+        pipe.Reset();
+    }
+    AscendC::SyncAll<false>();
+
+    CubeFc3l(pipe, args.fc_in_gm, args.fc_w_nz_gm, args.fc_part_gm, 1);
+    AscendC::SyncAll<false>();
+
+    uint32_t win_seq = 0U;
+    if ASCEND_IS_AIV {
+        win_seq = dspine_shared::DspineReadSeq(args.comm_win_gm) + 1U;
+    }
+#ifdef L78_ONEHOP_COMM
+    dspine_shared::Inline1HopRsAgBf16(
+        pipe, args.comm_win_gm, win_seq, args.fc_part_gm,
+        l79_step.addresses.norm.input, 1, args.rank);
+#else
+    dspine_shared::Inline8p2Ar(
+        pipe, args.comm_win_gm, win_seq, args.fc_part_gm,
+        l79_step.addresses.norm.input, 6144, args.rank);
+#endif
+    if ASCEND_IS_AIV {
+        pipe.Reset();
+    }
+    AscendC::SyncAll<false>();
+
+#ifdef K11220_DENSE78_COLD
+    SetSyncBaseAddr(l79_step.sync);
+    RunDenseLayer(
+        pipe, false, false, l79_step.config, l79_step.addresses, l79_step.communication,
+        0ULL, nullptr, args.l79_layer_pw, nullptr, 0U
+#ifdef L78_FUSE_HEAD_NORM
+        , false, args.l79_dense_ws_gm
+#endif
+        );
+    dspine_shared::Publish();
+    AscendC::SyncAll<false>();
+    SetSyncBaseAddr(sync_base);
+#endif
+
+    if ASCEND_IS_AIV {
+        ++win_seq;
+    }
+    dspine_shared::RunDraftHeadTopk(
+        pipe, 0ULL, l79_step.addresses.bridge[1], l79_step.communication.output,
+        args.s0_gamma_gm, args.cal_head_w_q8_nz_gm, args.cal_head_s8_gm,
+        args.seed_rec_buf_gm, args.c2b_act_q_gm, args.c2b_act_s_gm, args.c2b_acc_i32_gm,
+        args.logits_work_gm, args.gather_in_gm, args.gather_out_gm, args.comm_win_gm,
+        1, args.head_valid_vocab, args.head_vocab_start, args.k_seed,
+        args.rank, args.world_size, args.norm_eps, win_seq, false, args.head_vocab_lut_gm);
+
+    dspine_shared::RunBeamStepV3(
+        pipe, 0, args.max_b, args.b0, args.k_seed, args.b0, 0, args.k_sfa, 0,
+        0.0F, 0.0F,
+        args.gather_out_gm, args.draft_ctrl_gm, args.seed_top_i_gm, args.seed_top_lp_gm,
+        0ULL, args.prefix_topk_gm, 0ULL, args.indices_buf_gm,
+        0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+        0ULL, 0ULL, 0ULL, 0ULL,
+        0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+        args.beam_work_gm);
+
+    if ASCEND_IS_AIV {
+        pipe.Reset();
+        if (AscendC::GetBlockIdx() == 0) {
+            dspine_shared::DspineWriteSeq(args.comm_win_gm, win_seq);
+        }
+        dspine_shared::Publish();
+    }
+}
+"""
+
+_SEED0_2L_HOST_SNIPPET = """
+extern "C" int layer_tp_tree_seed0_2l_launch(
+    void* stream, uint64_t sync_base, uint64_t seed0_2l_args_gm)
+{
+    if (sync_base == 0ULL || seed0_2l_args_gm == 0ULL || (seed0_2l_args_gm % 64ULL) != 0ULL) {
+        return -1;
+    }
+    layer_tp_tree_chain::Seed0L79Kernel<<<24, nullptr, stream>>>(sync_base, seed0_2l_args_gm);
     return 0;
 }
 """
@@ -2003,7 +2660,7 @@ L78_VARIANT_SPECS: dict[int, tuple[int, str]] = {
     1024: (110419, "l78k1024"),
     512: (110420, "l78k512"),
 }
-L78_PATCH_VERSION = "a2_idx_ktopk_v1"
+L78_PATCH_VERSION = "a2_idx_ktopk_2l_v1"
 L78_BASE_DEFS: tuple[str, ...] = (
     "-DSFA_MM2_PAIR_LOAD=1",
     "-DQUERY_GROUPS_NARROW=1",
@@ -2100,6 +2757,8 @@ def _l78_effective_source_digest(src: Path, defs: Sequence[str]) -> str:
             _KV_COMMIT_HOST_SNIPPET,
             _DRAFT_WALK_DEVICE_SNIPPET,
             _DRAFT_WALK_HOST_SNIPPET,
+            _SEED0_2L_DEVICE_SNIPPET,
+            _SEED0_2L_HOST_SNIPPET,
         ),
         unset_macro_fn=_is_l78_build_unset_macro,
     )
@@ -2166,6 +2825,7 @@ def _l78_defs_for_world(world_size: int = 8) -> tuple[str, ...]:
             "-DK113000_WAVE16_RED2=1",
             "-DL78_ONEHOP_COMM=1",
             "-DL78_FUSE_HEAD_NORM=1",
+            "-DK11220_DENSE78_COLD=1",
         )
     else:
         base = tuple(d for d in L78_BASE_DEFS if not d.startswith("-DATTENTION_HEADS="))
@@ -2246,8 +2906,16 @@ def _patch_l78_copied_sources(out: Path) -> None:
         + _KV_COMMIT_DEVICE_SNIPPET
         + "\n"
         + _DRAFT_WALK_DEVICE_SNIPPET
+        + "\n"
+        + _SEED0_2L_DEVICE_SNIPPET
     )
-    host_inject = _KV_COMMIT_HOST_SNIPPET + "\n" + _DRAFT_WALK_HOST_SNIPPET
+    host_inject = (
+        _KV_COMMIT_HOST_SNIPPET
+        + "\n"
+        + _DRAFT_WALK_HOST_SNIPPET
+        + "\n"
+        + _SEED0_2L_HOST_SNIPPET
+    )
     kern_txt = kern_txt.replace(anchor_dev, dev_inject + "\n" + anchor_dev, 1)
     kern_txt = kern_txt.replace(anchor_host, host_inject + "\n" + anchor_host, 1)
     idx_launch_old = (
@@ -2391,6 +3059,8 @@ compile_variant() {{
         -Dlayer_tp_tree_shared_launch=layer_tp_tree_shared_launch_K$ver
         -Dlayer_tp_tree_kv_commit_launch=layer_tp_tree_kv_commit_launch_K$ver
         -Dlayer_tp_tree_draft_walk_launch=layer_tp_tree_draft_walk_launch_K$ver
+        -Dlayer_tp_tree_draft_walk_2l_launch=layer_tp_tree_draft_walk_2l_launch_K$ver
+        -Dlayer_tp_tree_seed0_2l_launch=layer_tp_tree_seed0_2l_launch_K$ver
         -Dlayer_tp_tree_set_mask_ptr=layer_tp_tree_set_mask_ptr_K$ver
         -Dlayer_tp_tree_set_exact_idx_ptrs=layer_tp_tree_set_exact_idx_ptrs_K$ver
         -Dlayer_tp_tree_set_seed_args_ptr=layer_tp_tree_set_seed_args_ptr_K$ver
