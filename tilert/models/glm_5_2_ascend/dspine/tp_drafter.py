@@ -1152,7 +1152,7 @@ class CalibratedL78V3Runner:
         )
         self.entry_kv_commit_2 = (
             bind_entry(self._ws_kvc, True, fn_kvc, False, custom_topk=self.kv_commit_topk)
-            if self.world_size == 16
+            if (self.world_size == 16 and self.w > self.COMMIT_M)
             else None
         )
         torch.npu.synchronize(dev)
@@ -1216,7 +1216,8 @@ class CalibratedL78V3Runner:
         )
         if st != 0:
             raise RuntimeError(f"prolog_prepare_meta failed: {st}")
-        torch.add(self.step_qlen_dev, self.step_qlen_dev, out=self.step_2qlen_dev)
+        if not (self.world_size == 16 and self.fn_walk is not None):
+            torch.add(self.step_qlen_dev, self.step_qlen_dev, out=self.step_2qlen_dev)
 
     def emit_draft_stage(self):
         import torch
