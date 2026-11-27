@@ -479,15 +479,16 @@ __aicore__ inline void Inline1HopEmbRecvRotSq(
 {
     if ASCEND_IS_AIV {
         const int32_t aiv = GetBlockIdx();
-        TBuf<TPosition::VECCALC> b_toks, b_bf16, b_bias, b_f1, b_f2, b_work, b_sum, b_sq16;
+        TBuf<TPosition::VECCALC> b_toks, b_bf16, b_bias, b_f1, b_f2, b_work, b_sum, b_sq16, b_flg;
         pipe.InitBuffer(b_toks, 64);
-        pipe.InitBuffer(b_bf16, 6144 * sizeof(bfloat16_t));
+        pipe.InitBuffer(b_bf16, 768 * sizeof(bfloat16_t));
         pipe.InitBuffer(b_bias, kDspineShardDim * sizeof(bfloat16_t));
         pipe.InitBuffer(b_f1, kDspineShardDim * sizeof(float));
         pipe.InitBuffer(b_f2, kDspineShardDim * sizeof(float));
         pipe.InitBuffer(b_work, kDspineShardDim * sizeof(float));
         pipe.InitBuffer(b_sum, 64);
         pipe.InitBuffer(b_sq16, 256 * sizeof(float));
+        pipe.InitBuffer(b_flg, 256 * sizeof(int32_t));
 
         auto ub_toks = b_toks.Get<int64_t>();
         auto ub_bf16 = b_bf16.Get<bfloat16_t>();
@@ -497,12 +498,15 @@ __aicore__ inline void Inline1HopEmbRecvRotSq(
         auto ub_work = b_work.Get<float>();
         auto ub_sum = b_sum.Get<float>();
         auto ub_sq16 = b_sq16.Get<float>();
+        auto ub_flg = b_flg.Get<int32_t>();
 
         GlobalTensor<int64_t> g_toks;
         GlobalTensor<bfloat16_t> g_rot, g_rbias, g_out;
         g_toks.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(active_toks_gm), 8);
-        g_rot.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rot_part_gm), b_rows * kDspineShardDim);
-        g_rbias.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rot_bias_gm), kDspineShardDim);
+        g_rot.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t*>(rot_part_gm), b_rows * kDspineShardDim);
+        g_rbias.SetGlobalBuffer(
+            reinterpret_cast<__gm__ bfloat16_t*>(rot_bias_gm), kDspineShardDim);
         g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(emb_out_gm), b_rows * 6144);
 
         DataCopy(ub_toks, g_toks, 8);
@@ -557,41 +561,52 @@ __aicore__ inline void Inline1HopEmbRecvRotSq(
                 aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_sq, 16 + rank), peer));
             *rem_sig = static_cast<int32_t>(ep_sq);
             dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
-        }
-
-        for (int32_t task = aiv; task < b_rows; task += 48) {
-            const int64_t tok = ub_toks.GetValue(task);
-            if (tok < vocab_start || tok >= vocab_end) {
-                __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_emb, task);
-                while (true) {
-                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
-                        const_cast<__gm__ int32_t*>(sig)));
-                    if (*sig == static_cast<int32_t>(ep_emb)) {
-                        break;
-                    }
-                }
-                __gm__ bfloat16_t* loc_emb = reinterpret_cast<__gm__ bfloat16_t*>(
-                    DspinePayloadPtr(comm_win_gm, ep_emb, 0)) + static_cast<int64_t>(task) * 6144;
-                GlobalTensor<bfloat16_t> g_src;
-                g_src.SetGlobalBuffer(loc_emb, 6144);
-                DataCopy(ub_bf16, g_src, 6144);
-                Fence<HardEvent::MTE2_MTE3>();
-                DataCopy(g_out[task * 6144], ub_bf16, 6144);
-                Fence<HardEvent::MTE3_MTE2>();
-            }
-        }
-
-        if (aiv == 0) {
-            for (int32_t p = 0; p < kDspineWorldSize; ++p) {
-                if (p != rank) {
-                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_sq, 16 + p);
+        } else if (aiv >= kDspineWorldSize) {
+            const int32_t n_recv = 48 - kDspineWorldSize;
+            const int32_t r_tid = aiv - kDspineWorldSize;
+            for (int32_t task = r_tid; task < b_rows * 8; task += n_recv) {
+                const int32_t r = task >> 3;
+                const int32_t ch = task & 7;
+                const int64_t tok = ub_toks.GetValue(r);
+                if (tok < vocab_start || tok >= vocab_end) {
+                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_emb, r);
                     while (true) {
                         dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
                             const_cast<__gm__ int32_t*>(sig)));
-                        if (*sig == static_cast<int32_t>(ep_sq)) {
+                        if (*sig == static_cast<int32_t>(ep_emb)) {
                             break;
                         }
                     }
+                    __gm__ bfloat16_t* loc_emb = reinterpret_cast<__gm__ bfloat16_t*>(
+                        DspinePayloadPtr(comm_win_gm, ep_emb, 0))
+                        + static_cast<int64_t>(r) * 6144 + static_cast<int64_t>(ch) * 768;
+                    GlobalTensor<bfloat16_t> g_src;
+                    g_src.SetGlobalBuffer(loc_emb, 768);
+                    DataCopy(ub_bf16, g_src, 768);
+                    Fence<HardEvent::MTE2_MTE3>();
+                    DataCopy(g_out[r * 6144 + ch * 768], ub_bf16, 768);
+                    Fence<HardEvent::MTE3_MTE2>();
+                }
+            }
+        } else {
+            GlobalTensor<int32_t> g_flg;
+            g_flg.SetGlobalBuffer(
+                DspineFlagPtr(comm_win_gm, ep_sq, 16), kDspineWorldSize * 16);
+            uint32_t pend = ((1U << kDspineWorldSize) - 1U) ^ (1U << rank);
+            const int32_t sig_sq = static_cast<int32_t>(ep_sq);
+            while (pend != 0U) {
+                DataCopy(ub_flg, g_flg, kDspineWorldSize * 16);
+                Fence<HardEvent::MTE2_S>();
+                uint32_t rem = pend;
+                while (rem != 0U) {
+                    const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
+                    if (ub_flg.GetValue(p * 16) == sig_sq) {
+                        pend &= ~(1U << p);
+                    }
+                }
+                if (pend != 0U) {
+                    Fence<HardEvent::S_MTE2>();
                 }
             }
             GlobalTensor<float> g_sq_all, g_sq_out;
@@ -639,6 +654,120 @@ __aicore__ inline void Inline1HopRsAgBf16(
 {
     if ASCEND_IS_AIV {
         const int32_t aiv = GetBlockIdx();
+        GlobalTensor<bfloat16_t> g_part, g_out;
+        g_part.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(partial_gm), eff * 6144);
+        g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm), eff * 6144);
+
+        if constexpr (kDspineWorldSize == 16) {
+            constexpr int32_t kPushCols = 2048;
+            constexpr int32_t kCols = 128;
+            const int32_t push_elems = eff * kPushCols;
+            const int32_t c_elems = eff * kCols;
+
+            TBuf<TPosition::VECCALC> b_stage, b_acc, b_flg;
+            pipe.InitBuffer(b_stage, 16384 * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_acc, 16 * 1024 * sizeof(float));
+            pipe.InitBuffer(b_flg, 256 * sizeof(int32_t));
+            auto stage = b_stage.Get<bfloat16_t>();
+            auto acc = b_acc.Get<float>();
+            auto ub_flg = b_flg.Get<int32_t>();
+
+            const uint32_t ua = static_cast<uint32_t>(aiv);
+            const int32_t t_grp = static_cast<int32_t>((ua * 683U) >> 11U);
+            const int32_t sub = aiv - t_grp * 3;
+            const int32_t peer = (rank + t_grp) & 15;
+            if (peer != rank) {
+                const DataCopyParams pack_p{
+                    static_cast<uint16_t>(eff),
+                    static_cast<uint16_t>(kPushCols * 2 / 32),
+                    static_cast<uint16_t>((6144 - kPushCols) * 2 / 32),
+                    0U};
+                DataCopy(stage, g_part[sub * kPushCols], pack_p);
+                Fence<HardEvent::MTE2_MTE3>();
+                __gm__ bfloat16_t* rem_dst = reinterpret_cast<__gm__ bfloat16_t*>(
+                    aclshmem_ptr(DspinePayloadPtr(comm_win_gm, epoch, rank), peer))
+                    + static_cast<int64_t>(sub) * push_elems;
+                GlobalTensor<bfloat16_t> g_rem;
+                g_rem.SetGlobalBuffer(rem_dst, push_elems);
+                DataCopy(g_rem, stage, push_elems);
+                Fence<HardEvent::MTE3_S>();
+                PipeBarrier<PIPE_ALL>();
+                DataSyncBarrier<MemDsbT::DDR>();
+                __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(DspineFlagPtr(comm_win_gm, epoch, sub * 16 + rank), peer));
+                *rem_sig = static_cast<int32_t>(epoch);
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
+            }
+
+            const int32_t r_sub = aiv >> 4;
+            const int32_t k16 = aiv & 15;
+            const DataCopyParams cp_loc{
+                static_cast<uint16_t>(eff),
+                static_cast<uint16_t>(kCols * 2 / 32),
+                static_cast<uint16_t>((6144 - kCols) * 2 / 32),
+                0U};
+            const DataCopyParams cp_rem{
+                static_cast<uint16_t>(eff),
+                static_cast<uint16_t>(kCols * 2 / 32),
+                static_cast<uint16_t>((kPushCols - kCols) * 2 / 32),
+                0U};
+            DataCopy(stage[rank * c_elems], g_part[r_sub * kPushCols + k16 * kCols], cp_loc);
+
+            const int32_t sig_val = static_cast<int32_t>(epoch);
+            GlobalTensor<int32_t> g_flg;
+            g_flg.SetGlobalBuffer(DspineFlagPtr(comm_win_gm, epoch, r_sub * 16), 256);
+            uint32_t pend = 0xFFFFU ^ (1U << rank);
+            while (pend != 0U) {
+                DataCopy(ub_flg, g_flg, 256);
+                Fence<HardEvent::MTE2_S>();
+                uint32_t rem = pend;
+                while (rem != 0U) {
+                    const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
+                    if (ub_flg.GetValue(p * 16) == sig_val) {
+                        __gm__ bfloat16_t* loc_p = reinterpret_cast<__gm__ bfloat16_t*>(
+                            DspinePayloadPtr(comm_win_gm, epoch, p))
+                            + static_cast<int64_t>(r_sub) * push_elems;
+                        GlobalTensor<bfloat16_t> g_p;
+                        g_p.SetGlobalBuffer(loc_p, push_elems);
+                        DataCopy(stage[p * c_elems], g_p[k16 * kCols], cp_rem);
+                        pend &= ~(1U << p);
+                    }
+                }
+                if (pend != 0U) {
+                    Fence<HardEvent::S_MTE2>();
+                }
+            }
+            Fence<HardEvent::MTE2_V>();
+            Cast(acc[0], stage[0], RoundMode::CAST_NONE, 16 * c_elems);
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < 8; ++k) {
+                Add(acc[k * c_elems], acc[k * c_elems], acc[(k + 8) * c_elems], c_elems);
+            }
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < 4; ++k) {
+                Add(acc[k * c_elems], acc[k * c_elems], acc[(k + 4) * c_elems], c_elems);
+            }
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < 2; ++k) {
+                Add(acc[k * c_elems], acc[k * c_elems], acc[(k + 2) * c_elems], c_elems);
+            }
+            PipeBarrier<PIPE_V>();
+            Add(acc[0], acc[0], acc[c_elems], c_elems);
+            PipeBarrier<PIPE_V>();
+            Cast(stage[0], acc[0], RoundMode::CAST_RINT, c_elems);
+            Fence<HardEvent::V_MTE3>();
+            const DataCopyParams st_loc{
+                static_cast<uint16_t>(eff),
+                static_cast<uint16_t>(kCols * 2 / 32),
+                0U,
+                static_cast<uint16_t>((6144 - kCols) * 2 / 32)};
+            DataCopy(g_out[r_sub * kPushCols + k16 * kCols], stage[0], st_loc);
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            return;
+        }
+
         constexpr int32_t kShard = kDspineShardDim;
         constexpr int32_t kSubCols = 128;
         const int32_t sub_elems = eff * kSubCols;
@@ -648,10 +777,6 @@ __aicore__ inline void Inline1HopRsAgBf16(
         pipe.InitBuffer(b_acc, 16 * 1024 * sizeof(float));
         auto stage = b_stage.Get<bfloat16_t>();
         auto acc = b_acc.Get<float>();
-
-        GlobalTensor<bfloat16_t> g_part, g_out;
-        g_part.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(partial_gm), eff * 6144);
-        g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm), eff * 6144);
 
         const uint32_t ua = static_cast<uint32_t>(aiv);
         const int32_t t_grp = static_cast<int32_t>((ua * 683U) >> 11U);
@@ -706,7 +831,8 @@ __aicore__ inline void Inline1HopRsAgBf16(
                 while (rem != 0U) {
                     const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
                     rem &= (rem - 1U);
-                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, epoch, p * 3 + s_sub);
+                    __gm__ volatile int32_t* sig =
+                        DspineFlagPtr(comm_win_gm, epoch, p * 3 + s_sub);
                     dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
                         const_cast<__gm__ int32_t*>(sig)));
                     if (*sig == sig_val) {
@@ -772,7 +898,8 @@ __aicore__ inline void Inline1HopRsAgBf16(
             *rem_sig = static_cast<int32_t>(epoch);
             dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
 
-            __gm__ volatile int32_t* loc_sig = DspineFlagPtr(comm_win_gm, epoch, 48 + rs_peer * 3 + sub);
+            __gm__ volatile int32_t* loc_sig =
+                DspineFlagPtr(comm_win_gm, epoch, 48 + rs_peer * 3 + sub);
             while (true) {
                 dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
                     const_cast<__gm__ int32_t*>(loc_sig)));

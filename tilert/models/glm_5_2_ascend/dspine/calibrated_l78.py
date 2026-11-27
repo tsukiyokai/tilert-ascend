@@ -1874,15 +1874,8 @@ __aicore__ inline void CubeMm2(
     AscendC::TPipe& pipe, uint64_t a_gm_addr, uint64_t b_nz_gm_addr, uint64_t c_gm_addr,
     int32_t eff, int32_t k_inner)
 {
-    if (k_inner == 64) {
-        CubeMm2Impl<64, 64>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
-    } else if (k_inner == 256) {
-        CubeMm2Impl<256, 32>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
-    } else if (k_inner == 768) {
-        CubeMm2Impl<768, 16>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
-    } else {
-        CubeMm2Impl<128, 64>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
-    }
+    (void)k_inner;
+    CubeMm2Impl<128, 64>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
 }
 
 template <bool kHasL79>
@@ -1930,6 +1923,14 @@ __aicore__ inline void DraftWalkImpl(
         }
     }
     TPipe pipe;
+    constexpr uint32_t kRotBytes =
+        6144U * static_cast<uint32_t>(dspine_shared::kDspineShardDim) * 2U;
+    constexpr uint32_t kWehBytes =
+        static_cast<uint32_t>(dspine_shared::kDspineEhIn) * 6144U * 2U;
+    if ASCEND_IS_AIC {
+        const PrefetchSpan rot0_pf[1] = {{args.rot_w_step_nz_gm[0], kRotBytes}};
+        PrefetchSpansAic(pipe, rot0_pf, 1);
+    }
     const ChainStep& step0 = steps[0];
     dspine_shared::RunBeamStepV3(
         pipe, -1, args.b0, args.b0, args.b0, args.b0, 0, args.k_sfa, 0,
@@ -1985,6 +1986,10 @@ __aicore__ inline void DraftWalkImpl(
         if ASCEND_IS_AIV {
             ep_sq = ++win_seq;
         }
+        if ASCEND_IS_AIC {
+            const PrefetchSpan eh_pf[1] = {{args.w_eh_step_nz_gm[s_idx], kWehBytes}};
+            PrefetchSpansAic(pipe, eh_pf, 1);
+        }
         dspine_shared::Inline1HopEmbRecvRotSq(
             pipe, args.comm_win_gm, ep_emb, ep_sq, args.active_toks_gm,
             args.rot_part_gm, args.rot_b_step_gm[s_idx], args.prolog_comm_out_gm,
@@ -2009,6 +2014,10 @@ __aicore__ inline void DraftWalkImpl(
         uint32_t ep_ag = 0U;
         if ASCEND_IS_AIV {
             ep_ag = ++win_seq;
+        }
+        if ASCEND_IS_AIC {
+            const PrefetchSpan l78_pf[1] = {{step.addresses.attention.main_weights[0], 12582912U}};
+            PrefetchSpansAic(pipe, l78_pf, 1);
         }
         dspine_shared::Inline1HopRsAgBf16(
             pipe, args.comm_win_gm, ep_ag, args.eh_comm_in_gm,
@@ -2154,6 +2163,13 @@ __aicore__ inline void DraftWalkImpl(
         const int32_t nxt_b = (s + 1 < step_count) ? args.step_m_rows[s + 1] : 0;
         const ChainStep& step_nxt = steps[nxt_s];
         const bool prefix_tail_only = (d + 1 <= 64 && nxt_b <= args.b0);
+        if ASCEND_IS_AIC {
+            if (s + 1 < step_count) {
+                const int32_t nxt_s_idx = (s + 1 < args.max_d) ? (s + 1) : (args.max_d - 1);
+                const PrefetchSpan rot_pf[1] = {{args.rot_w_step_nz_gm[nxt_s_idx], kRotBytes}};
+                PrefetchSpansAic(pipe, rot_pf, 1);
+            }
+        }
         dspine_shared::RunBeamStepV3(
             pipe, d, m_rows, m_rows, args.step_k_top[s], nxt_b, 0, args.k_sfa, slot_cur,
             args.beta_margin, args.beta_depth,
@@ -2862,7 +2878,11 @@ def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
     heads = 64 // ws
     local_exp = 256 // ws
     if ws == 16:
-        drop = {"-DK112612_OVERLAP_SH_P4=1"}
+        drop = {
+            "-DK112612_OVERLAP_SH_P4=1",
+            "-DK11220_MULTI_M16=1",
+            "-DK11220_MULTI_M32=1",
+        }
         base = tuple(
             d
             for d in L78_BASE_DEFS
