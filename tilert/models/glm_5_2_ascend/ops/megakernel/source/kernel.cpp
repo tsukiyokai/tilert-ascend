@@ -158,12 +158,14 @@ __aicore__ inline void RunFusedNextNormFromArena(
     AscendC::LocalTensor<uint8_t> arena, int64_t t, __gm__ bfloat16_t* next_input,
     __gm__ bfloat16_t* next_retained, __gm__ bfloat16_t* next_normalized,
     __gm__ int8_t* next_codes, __gm__ float* next_scales, float next_epsilon,
-    __gm__ bfloat16_t* next_gamma, bool wave16_layout)
+    __gm__ bfloat16_t* next_gamma, bool wave16_layout,
+    __gm__ volatile int32_t* red2_done_gm = nullptr)
 #else
 __aicore__ inline void RunFusedNextNormFromArena(
     AscendC::LocalTensor<uint8_t> arena, int64_t t, __gm__ bfloat16_t* next_input,
     __gm__ bfloat16_t* next_retained, __gm__ bfloat16_t* next_normalized,
-    __gm__ int8_t* next_codes, __gm__ float* next_scales, float next_epsilon)
+    __gm__ int8_t* next_codes, __gm__ float* next_scales, float next_epsilon,
+    __gm__ volatile int32_t* red2_done_gm = nullptr)
 #endif
 {
     auto red2_bf16 = arena[139264].ReinterpretCast<bfloat16_t>();
@@ -262,6 +264,8 @@ __aicore__ inline void RunFusedNextNormFromArena(
     Mul(x_f32, x_f32, sqx, 6144);
     PipeBarrier<PIPE_V>();
     Cast(x1, x_f32, RoundMode::CAST_RINT, 6144);
+    bool has_norm_m3v = false;
+    TEventID e_m3v_1 = 0;
     if (next_normalized != nullptr) {
         const auto e_vm3_1 = GetTPipePtr()->FetchEventID(HardEvent::V_MTE3);
         SetFlag<HardEvent::V_MTE3>(e_vm3_1);
@@ -270,11 +274,15 @@ __aicore__ inline void RunFusedNextNormFromArena(
         norm_gm.SetGlobalBuffer(next_normalized + t * 6144, 6144);
         DataCopy(norm_gm, x1, 6144);
 #ifdef K113000_WAVE16_RED2
-        const auto e_m3v_1 = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
+        e_m3v_1 = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
         SetFlag<HardEvent::MTE3_V>(e_m3v_1);
-        WaitFlag<HardEvent::MTE3_V>(e_m3v_1);
-        GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(e_m3v_1);
+        has_norm_m3v = true;
 #endif
+    }
+    if (t == 0 && red2_done_gm != nullptr) {
+        *red2_done_gm = 1;
+        dcci_cacheline(
+            reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ int32_t*>(red2_done_gm)));
     }
 #ifdef K113000_WAVE16_RED2
     PipeBarrier<PIPE_V>();
@@ -283,7 +291,8 @@ __aicore__ inline void RunFusedNextNormFromArena(
 #endif
     whole_layer_norm::device::DynamicQuantRow quant;
     quant.InitFromTensor(arena);
-    quant.Process(nullptr, next_codes + t * 6144, next_scales + t, nullptr, t, 0, nullptr, nullptr);
+    quant.Process(nullptr, next_codes + t * 6144, next_scales + t, nullptr, t, 0,
+                  nullptr, nullptr, has_norm_m3v, e_m3v_1);
 #ifndef K113000_WAVE16_RED2
     PipeBarrier<PIPE_ALL>();
 #endif
@@ -418,7 +427,7 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
     uint64_t next_residual = 0, uint64_t next_gamma = 0,
     uint64_t next_retained = 0, uint64_t next_normalized = 0,
     uint64_t next_codes = 0, uint64_t next_scales = 0, float next_epsilon = 0.0F,
-    uint32_t red1_epoch = 0U
+    uint32_t red1_epoch = 0U, __gm__ volatile int32_t* red2_done_gm = nullptr
 #ifdef L78_FUSE_HEAD_NORM
     , uint64_t head_gamma_gm = 0ULL, uint64_t head_recs_gm = 0ULL,
     uint64_t head_act_q_gm = 0ULL, uint64_t head_act_s_gm = 0ULL,
@@ -586,6 +595,7 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
 #else
             const __gm__ bfloat16_t* pre_sh_ptr = nullptr;
 #endif
+            __gm__ bfloat16_t* norm_in_gm = reinterpret_cast<__gm__ bfloat16_t*>(output);
             whole_layer_tree::AllReduceSlotsToBf16(buffers,
                 (__gm__ uint8_t*)communication.window,
                 (__gm__ bfloat16_t*)partial, (__gm__ bfloat16_t*)output,
@@ -598,12 +608,20 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
                 pre_sh_ptr, prof_acc,
                 reinterpret_cast<const __gm__ bfloat16_t*>(next_residual),
                 reinterpret_cast<const __gm__ bfloat16_t*>(next_gamma),
-                fused_next_norm);
-            if (fused_next_norm && GetBlockIdx() < rows) {
+                fused_next_norm, &norm_in_gm);
+            const uint32_t ntid = static_cast<uint32_t>(GetBlockIdx());
+            const bool norm_spread = (communication.ranks == 16) && (rows <= 24);
+            const bool norm_active = norm_spread
+                ? (((ntid & 1U) == 0U) && (static_cast<int64_t>(ntid >> 1U) < rows))
+                : (static_cast<int64_t>(ntid) < rows);
+            const int64_t norm_t = norm_spread
+                ? static_cast<int64_t>(ntid >> 1U)
+                : static_cast<int64_t>(ntid);
+            if (fused_next_norm && norm_active) {
 #ifdef L78_FUSE_HEAD_NORM
                 if (head_gamma_gm != 0ULL) {
-                    RunFusedHeadNormFromArena(arena, GetBlockIdx(),
-                        reinterpret_cast<__gm__ bfloat16_t*>(output),
+                    RunFusedHeadNormFromArena(arena, norm_t,
+                        norm_in_gm,
                         reinterpret_cast<__gm__ bfloat16_t*>(head_gamma_gm),
                         reinterpret_cast<__gm__ bfloat16_t*>(head_recs_gm),
                         reinterpret_cast<__gm__ int8_t*>(head_act_q_gm),
@@ -613,23 +631,25 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
 #endif
                 {
 #ifdef K113000_WAVE16_RED2
-                RunFusedNextNormFromArena(arena, GetBlockIdx(),
-                    reinterpret_cast<__gm__ bfloat16_t*>(output),
+                RunFusedNextNormFromArena(arena, norm_t,
+                    norm_in_gm,
                     reinterpret_cast<__gm__ bfloat16_t*>(next_retained),
                     reinterpret_cast<__gm__ bfloat16_t*>(next_normalized),
                     reinterpret_cast<__gm__ int8_t*>(next_codes),
                     reinterpret_cast<__gm__ float*>(next_scales),
                     next_epsilon,
                     reinterpret_cast<__gm__ bfloat16_t*>(next_gamma),
-                    communication.ranks == 16);
+                    communication.ranks == 16,
+                    red2_done_gm);
 #else
-                RunFusedNextNormFromArena(arena, GetBlockIdx(),
-                    reinterpret_cast<__gm__ bfloat16_t*>(output),
+                RunFusedNextNormFromArena(arena, norm_t,
+                    norm_in_gm,
                     reinterpret_cast<__gm__ bfloat16_t*>(next_retained),
                     reinterpret_cast<__gm__ bfloat16_t*>(next_normalized),
                     reinterpret_cast<__gm__ int8_t*>(next_codes),
                     reinterpret_cast<__gm__ float*>(next_scales),
-                    next_epsilon);
+                    next_epsilon,
+                    red2_done_gm);
 #endif
                 }
             }
@@ -981,6 +1001,11 @@ __aicore__ inline void RunLayer(
                 (fused_next_norm && !fused_head_norm) ? next_step->addresses.norm.scales : 0ULL,
                 fused_next_norm ? (fused_head_norm ? config.input_epsilon : next_step->config.input_epsilon) : 0.0F,
                 0U,
+#ifdef K11220_PF_RED2_FULL
+                fused_head_norm ? nullptr : red2_done_gm,
+#else
+                nullptr,
+#endif
                 fused_head_norm ? head_gamma_gm : 0ULL,
                 fused_head_norm ? head_recs_gm : 0ULL,
                 fused_head_norm ? head_act_q_gm : 0ULL,
@@ -1012,12 +1037,19 @@ __aicore__ inline void RunLayer(
                 (fused_next_norm && next_idx) ? next_step->addresses.norm.normalized : 0ULL,
                 fused_next_norm ? next_step->addresses.norm.codes : 0ULL,
                 fused_next_norm ? next_step->addresses.norm.scales : 0ULL,
-                fused_next_norm ? next_step->config.input_epsilon : 0.0F);
+                fused_next_norm ? next_step->config.input_epsilon : 0.0F,
+                0U,
+#ifdef K11220_PF_RED2_FULL
+                red2_done_gm
+#else
+                nullptr
+#endif
+                );
 #endif
 #endif
 #ifdef K11220_PF_RED2_FULL
     if ASCEND_IS_AIV {
-        if (GetBlockIdx() == 0) {
+        if (!fused_next_norm && GetBlockIdx() == 0) {
             *red2_done_gm = 1;
             dcci_cacheline(
                 reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ int32_t*>(red2_done_gm)));

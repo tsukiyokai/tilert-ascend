@@ -194,6 +194,78 @@ struct Stages {
                 return;
             }
 #endif
+#if defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H) && defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
+            if (shmem_dst_base != nullptr && whole_layer_tree::IsTp16Red2Rs384(comm_ranks, rows, sip_relay)) {
+                using namespace AscendC;
+                const uint32_t tid = static_cast<uint32_t>(GetBlockIdx());
+                if (tid < 48U) {
+                    const uint32_t d_pair = tid & 7U;
+                    const uint32_t g = tid >> 3U;
+                    const uint32_t u_rows = static_cast<uint32_t>(rows);
+                    const uint32_t q_r = (u_rows * 683U) >> 12U;
+                    const uint32_t rem_r = u_rows - q_r * 6U;
+                    const int64_t r_beg = static_cast<int64_t>(g * q_r + ((g < rem_r) ? g : rem_r));
+                    const int64_t r_end = r_beg + static_cast<int64_t>(q_r + ((g < rem_r) ? 1U : 0U));
+                    if (r_beg < r_end) {
+                        const int64_t cap = input.capacity;
+                        const int64_t t0 = static_cast<int64_t>(d_pair) * 3;
+                        const int64_t col = static_cast<int64_t>(d_pair) * 768;
+                        GlobalTensor<int32_t> source;
+                        GlobalTensor<float> weight_scale, token_scale;
+                        source.SetGlobalBuffer(Payload<int32_t>(input.down_offset), cap * 6144);
+                        weight_scale.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input.down_scale), 6144);
+                        token_scale.SetGlobalBuffer(Payload<float>(input.scale_offset), cap * 8);
+                        auto out_bf16 = ws.other.template ReinterpretCast<bfloat16_t>();
+                        mla_tail::device::Fence<HardEvent::V_MTE2>();
+                        mla_tail::device::Fence<HardEvent::MTE3_V>();
+                        DataCopy(ws.scale, weight_scale[col], 768);
+                        const int64_t b_cnt = r_end - r_beg;
+                        for (int64_t rr = 0; rr < b_cnt; ++rr) {
+                            const int64_t r = r_beg + rr;
+                            DataCopy(ws.staging, source[(t0 * cap + r) * 256],
+                                     DataCopyParams{3, 32, static_cast<uint16_t>((cap - 1) * 32), 0});
+                            DataCopy(ws.maximum, token_scale[r * 8], 8);
+                            mla_tail::device::Fence<HardEvent::MTE2_V>();
+                            mla_tail::device::Fence<HardEvent::MTE2_S>();
+                            Cast(ws.value, ws.staging, RoundMode::CAST_RINT, 768);
+                            PipeBarrier<PIPE_V>();
+                            Muls(ws.work, ws.scale, ws.maximum.GetValue(0), 768);
+                            PipeBarrier<PIPE_V>();
+                            Mul(ws.value, ws.value, ws.work, 768);
+                            PipeBarrier<PIPE_V>();
+                            Cast(out_bf16[rr * 384], ws.value[0], RoundMode::CAST_RINT, 384);
+                            Cast(out_bf16[1152 + rr * 384], ws.value[384], RoundMode::CAST_RINT, 384);
+                            if (rr + 1 < b_cnt) {
+                                mla_tail::device::Fence<HardEvent::V_MTE2>();
+                            }
+                        }
+                        mla_tail::device::Fence<HardEvent::V_MTE3>();
+                        const int64_t elems = b_cnt * 384;
+                        const int32_t peers[2] = {
+                            static_cast<int32_t>(d_pair * 2U + (g & 1U)),
+                            static_cast<int32_t>(d_pair * 2U + ((g & 1U) ^ 1U)),
+                        };
+                        const int64_t ub_offs[2] = {
+                            ((g & 1U) == 0U) ? 0 : 1152,
+                            ((g & 1U) == 0U) ? 1152 : 0,
+                        };
+                        for (int32_t k = 0; k < 2; ++k) {
+                            const int32_t dst_r = peers[k];
+                            __gm__ bfloat16_t* dst_ptr = (dst_r == comm_rank)
+                                ? (shmem_dst_base + r_beg * 384)
+                                : reinterpret_cast<__gm__ bfloat16_t*>(
+                                      aclshmem_ptr(shmem_dst_base + r_beg * 384, dst_r));
+                            GlobalTensor<bfloat16_t> dst_gm;
+                            dst_gm.SetGlobalBuffer(dst_ptr, elems);
+                            DataCopy(dst_gm, out_bf16[ub_offs[k]], elems);
+                        }
+                    }
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                return;
+            }
+#endif
 #if defined(K11220_SH_ROW_1D)
             if (rows > 0) {
                 using namespace AscendC;

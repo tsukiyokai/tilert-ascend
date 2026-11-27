@@ -92,6 +92,27 @@ __aicore__ inline __gm__ int32_t* Red1AgReady(
         + 16U + (epoch & 3U);
 }
 
+__aicore__ inline __gm__ int32_t* Red2AgReady(
+    __gm__ uint8_t* window, const CommunicationLayout& layout,
+    int32_t ranks, uint32_t epoch, int32_t sender)
+{
+    return reinterpret_cast<__gm__ int32_t*>(
+        window + layout.ready + static_cast<uint64_t>(ranks + sender) * kCommunicationCacheLine)
+        + 24U + (epoch & 3U);
+}
+
+__aicore__ inline constexpr bool IsTp16Red2Rs384(int32_t ranks, int64_t rows, bool quad4)
+{
+#if defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
+    return (ranks == 16) && quad4 && (rows >= 1) && (rows <= 16);
+#else
+    (void)ranks;
+    (void)rows;
+    (void)quad4;
+    return false;
+#endif
+}
+
 __aicore__ inline void SignalPeerReady(
     __gm__ uint8_t* window, const CommunicationLayout& layout,
     int32_t ranks, uint32_t epoch, int32_t rank, int32_t peer)
@@ -1166,7 +1187,8 @@ __aicore__ inline void AllReduceSlotsToBf16(
     int64_t* prof_acc = nullptr,
     __gm__ const bfloat16_t* next_residual = nullptr,
     __gm__ const bfloat16_t* next_gamma = nullptr,
-    bool fused_next_norm = false)
+    bool fused_next_norm = false,
+    __gm__ bfloat16_t** out_norm_in = nullptr)
 {
     const bool quad4 = IsQuad4Active(capacity, rows);
     const CommunicationLayout layout = quad4
@@ -1181,6 +1203,21 @@ __aicore__ inline void AllReduceSlotsToBf16(
             }
             const int32_t peer = (rank + static_cast<int32_t>(off)) & (ranks - 1);
             SignalPeerReady(window, layout, ranks, rt_epoch, rank, peer);
+        }
+#if defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
+        if (IsTp16Red2Rs384(ranks, rows, quad4) && pre_shared_sum == nullptr) {
+            __gm__ bfloat16_t* ag_buf = ReduceCommunicationPayloadSlotsRs384(
+                buffers, window, layout, output, rows, rank, sh_epoch, rt_epoch,
+                vector_index, expert_ids, probabilities, owner_gm, prof_acc,
+                next_residual, fused_next_norm);
+            if (out_norm_in != nullptr) {
+                *out_norm_in = fused_next_norm ? ag_buf : output;
+            }
+            return;
+        }
+#endif
+        if (out_norm_in != nullptr) {
+            *out_norm_in = output;
         }
 #if defined(K11220_RS768_PUSH) || defined(K112600_RS768_HIW)
 #ifdef K11220_RS768_PUSH

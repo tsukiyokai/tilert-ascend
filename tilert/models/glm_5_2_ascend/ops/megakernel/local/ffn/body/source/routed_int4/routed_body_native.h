@@ -3288,9 +3288,17 @@ __aicore__ inline void Forward(
                     + comm_rank * layout.rank_bytes);
             }
 #else
-            sh_dst_base = reinterpret_cast<__gm__ bfloat16_t*>(
-                comm_window + layout.payload + (sh_epoch & p_mask) * layout.plane_bytes
-                + comm_rank * layout.rank_bytes);
+            if (whole_layer_tree::IsTp16Red2Rs384(comm_ranks, arguments.rows, sh_quad4)) {
+                const int64_t sh_rs_stride =
+                    static_cast<int64_t>(layout.rank_bytes / sizeof(bfloat16_t)) >> 4;
+                sh_dst_base = reinterpret_cast<__gm__ bfloat16_t*>(
+                    comm_window + layout.payload + (sh_epoch & p_mask) * layout.plane_bytes)
+                    + static_cast<int64_t>(comm_rank) * sh_rs_stride;
+            } else {
+                sh_dst_base = reinterpret_cast<__gm__ bfloat16_t*>(
+                    comm_window + layout.payload + (sh_epoch & p_mask) * layout.plane_bytes
+                    + comm_rank * layout.rank_bytes);
+            }
 #endif
         }
 #endif

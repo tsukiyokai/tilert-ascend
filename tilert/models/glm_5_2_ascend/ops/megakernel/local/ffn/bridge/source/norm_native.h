@@ -48,7 +48,8 @@ public:
     __aicore__ inline void Process(__gm__ bfloat16_t* input,
         __gm__ int8_t* output, __gm__ float* scale,
         __gm__ int8_t* staged = nullptr, int64_t row = 0, int64_t capacity = 0,
-        __gm__ int8_t* routed_out = nullptr, __gm__ float* routed_scale = nullptr)
+        __gm__ int8_t* routed_out = nullptr, __gm__ float* routed_scale = nullptr,
+        bool has_bf16_m3v = false, TEventID bf16_m3v = 0)
     {
         GlobalTensor<bfloat16_t> source;
         GlobalTensor<int8_t> destination;
@@ -87,6 +88,10 @@ public:
         PipeBarrier<PIPE_V>();
         SetDeqScale(static_cast<half>(1.0F));
         PipeBarrier<PIPE_V>();
+        if (has_bf16_m3v) {
+            WaitFlag<HardEvent::MTE3_V>(bf16_m3v);
+            GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(bf16_m3v);
+        }
         auto fp16 = bf16_.ReinterpretCast<half>();
         Cast(fp16, integers, RoundMode::CAST_ROUND, kHidden);
         PipeBarrier<PIPE_V>();
@@ -107,7 +112,6 @@ public:
             DataCopy(destination, codes_, kHidden);
         }
         RmsNorm::DataCopyCustom<float>(scales, scalar_, 1);
-        Fence<HardEvent::MTE3_V>();
         if (routed_out != nullptr) {
             const float dynamic_scale = maximum == 0.0F ? 0.0F : (127.0F / maximum);
             const float r_scale_val = maximum == 0.0F ? 0.0F : (1.0F / dynamic_scale);
@@ -131,7 +135,6 @@ public:
             DataCopy(r_dst, r_codes, kHidden);
             DataCopyPad(r_scale, r_scalar,
                         DataCopyExtParams{1, sizeof(float), 0, 0, 0});
-            Fence<HardEvent::MTE3_V>();
         }
     }
 

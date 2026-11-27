@@ -409,6 +409,352 @@ __aicore__ inline void ReduceCommunicationPayloadTiled(
     }
 }
 
+#if defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
+__aicore__ inline __gm__ bfloat16_t* ReduceCommunicationPayloadSlotsRs384(
+    CommunicationBuffers& buffers, __gm__ uint8_t* window,
+    const CommunicationLayout& layout, __gm__ bfloat16_t* output, int64_t rows,
+    int32_t rank, uint32_t sh_epoch, uint32_t rt_epoch, int64_t vector_index,
+    __gm__ const int32_t* expert_ids, __gm__ const float* probabilities,
+    const __gm__ uint8_t* owner_gm, int64_t* prof_acc,
+    __gm__ const bfloat16_t* next_residual, bool fused_next_norm)
+{
+#ifdef ENABLE_KERNEL_PROF
+    const int64_t t_r2_enter = (prof_acc != nullptr && vector_index == 0) ? AscendC::GetSystemCycle() : 0;
+    int64_t t_sh_done = t_r2_enter;
+    int64_t t_r2_arr = t_r2_enter;
+#else
+    (void)prof_acc;
+#endif
+    constexpr int64_t kRsChunk = 384;
+    const uint32_t tid = static_cast<uint32_t>(vector_index);
+    const int32_t sh_signal = static_cast<int32_t>(sh_epoch);
+    const int32_t signal = static_cast<int32_t>(rt_epoch);
+    const int64_t rank_stride = static_cast<int64_t>(layout.rank_bytes / sizeof(bfloat16_t));
+    const int64_t sh_rs_stride = rank_stride >> 4;
+    __gm__ bfloat16_t* sh_plane = reinterpret_cast<__gm__ bfloat16_t*>(
+        window + layout.payload + (sh_epoch & 3U) * layout.plane_bytes);
+    __gm__ bfloat16_t* rt_plane = reinterpret_cast<__gm__ bfloat16_t*>(
+        window + layout.payload + (rt_epoch & 3U) * layout.plane_bytes);
+    __gm__ bfloat16_t* ag_buf = sh_plane + rank_stride;
+    const bool norm_active = ((tid & 1U) == 0U) && ((tid >> 1U) < static_cast<uint32_t>(rows));
+    const int64_t local_tok = static_cast<int64_t>(tid >> 1U);
+
+    if (norm_active) {
+        AscendC::GlobalTensor<int32_t> eids_gm;
+        AscendC::GlobalTensor<float> probs_gm;
+        eids_gm.SetGlobalBuffer(const_cast<__gm__ int32_t*>(expert_ids), rows * 8);
+        probs_gm.SetGlobalBuffer(const_cast<__gm__ float*>(probabilities), rows * 8);
+        auto eids_ub = buffers.accumulator[26624].ReinterpretCast<int32_t>();
+        auto probs_ub = buffers.accumulator[26880];
+        auto owner_ub = buffers.accumulator[27136].ReinterpretCast<uint32_t>();
+        auto sig_ub = buffers.accumulator[27200].ReinterpretCast<int32_t>();
+        AscendC::DataCopy(eids_ub, eids_gm, rows * 8);
+        AscendC::DataCopy(probs_ub, probs_gm, rows * 8);
+        if (owner_gm != nullptr) {
+            AscendC::GlobalTensor<uint32_t> own_src;
+            own_src.SetGlobalBuffer(
+                reinterpret_cast<__gm__ uint32_t*>(const_cast<__gm__ uint8_t*>(owner_gm)), 64);
+            AscendC::DataCopy(owner_ub, own_src, 64);
+        }
+        constexpr uint32_t kReadyIntsPerRank =
+            static_cast<uint32_t>(kCommunicationCacheLine / sizeof(int32_t));
+        constexpr int32_t kReadyPollInts = 16 * static_cast<int32_t>(kReadyIntsPerRank);
+        AscendC::GlobalTensor<int32_t> ready_gm;
+        ready_gm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ int32_t*>(window + layout.ready), kReadyPollInts);
+        AscendC::DataCopy(sig_ub, ready_gm, kReadyPollInts);
+        if (fused_next_norm && next_residual != nullptr) {
+            AscendC::GlobalTensor<bfloat16_t> res_gm;
+            res_gm.SetGlobalBuffer(
+                const_cast<__gm__ bfloat16_t*>(next_residual) + local_tok * 6144, 6144);
+            AscendC::DataCopy(
+                buffers.accumulator[27712].ReinterpretCast<bfloat16_t>(), res_gm, 6144);
+        }
+        CommunicationFence<AscendC::HardEvent::MTE2_S>();
+
+        uint32_t sh_unready = 0xFFFFU & ~(1U << static_cast<uint32_t>(rank));
+        uint32_t rt_unready = sh_unready;
+        const uint32_t sh_s_ep = sh_epoch & 3U;
+        const uint32_t rt_s_ep = rt_epoch & 3U;
+        for (uint32_t r = 0U; r < 16U; ++r) {
+            const uint32_t rbit = 1U << r;
+            if ((sh_unready & rbit) != 0U && sig_ub.GetValue(r * kReadyIntsPerRank + sh_s_ep) == sh_signal) {
+                sh_unready &= ~rbit;
+            }
+            if ((rt_unready & rbit) != 0U && sig_ub.GetValue(r * kReadyIntsPerRank + rt_s_ep) == signal) {
+                rt_unready &= ~rbit;
+            }
+        }
+        while (sh_unready != 0U) {
+            uint32_t rem = sh_unready;
+            while (rem != 0U) {
+                const uint32_t r = static_cast<uint32_t>(__builtin_ctz(rem));
+                rem &= (rem - 1U);
+                __gm__ volatile int32_t* sig_addr =
+                    CommunicationReady(window, layout, 16, sh_epoch, static_cast<int32_t>(r));
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                    const_cast<__gm__ int32_t*>(sig_addr)));
+                if (*sig_addr == sh_signal) {
+                    sh_unready &= ~(1U << r);
+                }
+            }
+        }
+        const TreePlan plan = GetTreePlan(16);
+        for (int32_t l = 0; l < 16; ++l) {
+            const int32_t leaf = (l + static_cast<int32_t>(local_tok)) & 15;
+            const TreeStep step = GetTreeStep(plan, leaf);
+            AscendC::GlobalTensor<bfloat16_t> sh_src;
+            sh_src.SetGlobalBuffer(
+                sh_plane + static_cast<int64_t>(step.rank) * sh_rs_stride + local_tok * kRsChunk,
+                kRsChunk);
+            AscendC::DataCopy(buffers.narrow[leaf * kRsChunk], sh_src, kRsChunk);
+        }
+#if defined(ENABLE_KERNEL_PROF) && defined(K112824_SPLIT_PROF)
+        if (prof_acc != nullptr && vector_index == 0) {
+            t_sh_done = AscendC::GetSystemCycle();
+        }
+#endif
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+        auto rt_narrow = buffers.narrow[16384];
+        const int64_t col = static_cast<int64_t>(rank) * kRsChunk;
+        int8_t slot_owner[8];
+        uint32_t slot_pending = 0U;
+        uint32_t wait_owners = 0U;
+        for (int64_t s = 0; s < 8; ++s) {
+            const int64_t slot = (s + local_tok) & 7;
+            const int64_t orig = local_tok * 8 + slot;
+            const int32_t signed_eid = eids_ub.GetValue(orig);
+            if (signed_eid < 0) {
+                slot_owner[slot] = -1;
+                continue;
+            }
+            const uint32_t ge = static_cast<uint32_t>(signed_eid) & 255U;
+            int32_t owner;
+            if (owner_gm != nullptr) {
+                const uint32_t ow32 = owner_ub.GetValue(ge >> 2U);
+                owner = static_cast<int32_t>((ow32 >> ((ge & 3U) << 3U)) & 0xFFU);
+            } else {
+                owner = static_cast<int32_t>(ge >> kExpertShift);
+            }
+            slot_owner[slot] = static_cast<int8_t>(owner);
+            const uint32_t obit = 1U << static_cast<uint32_t>(owner);
+            if ((rt_unready & obit) == 0U) {
+                __gm__ bfloat16_t* src_base = (owner == rank) ? rt_plane
+                    : reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(rt_plane, owner));
+                AscendC::GlobalTensor<bfloat16_t> source;
+                source.SetGlobalBuffer(src_base + orig * kCommunicationHidden + col, kRsChunk);
+                AscendC::DataCopy(rt_narrow[slot * kRsChunk], source, kRsChunk);
+            } else {
+                slot_pending |= (1U << slot);
+                wait_owners |= obit;
+            }
+        }
+
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        auto acc = buffers.accumulator[0];
+        auto sh_acc = buffers.accumulator[16384];
+        AscendC::Cast(acc[0], buffers.narrow[0], AscendC::RoundMode::CAST_NONE, 16 * kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (int32_t stride = 1; stride < 16; stride <<= 1) {
+            for (int32_t i = 0; i + stride < 16; i += (stride << 1)) {
+                AscendC::Add(acc[i * kRsChunk], acc[i * kRsChunk],
+                             acc[(i + stride) * kRsChunk], kRsChunk);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Cast(buffers.narrow[0], acc[0], AscendC::RoundMode::CAST_RINT, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(sh_acc, buffers.narrow[0], AscendC::RoundMode::CAST_NONE, kRsChunk);
+
+        const uint32_t o_shift = static_cast<uint32_t>(local_tok) & 15U;
+        while (wait_owners != 0U) {
+            uint32_t rem = (o_shift == 0U) ? wait_owners
+                : (((wait_owners >> o_shift) | (wait_owners << (16U - o_shift))) & 0xFFFFU);
+            while (rem != 0U) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(rem));
+                rem &= (rem - 1U);
+                const int32_t owner = static_cast<int32_t>((bit + o_shift) & 15U);
+                const uint32_t obit = 1U << static_cast<uint32_t>(owner);
+                if ((rt_unready & obit) != 0U) {
+                    __gm__ volatile int32_t* sig_addr =
+                        CommunicationReady(window, layout, 16, rt_epoch, owner);
+                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                        const_cast<__gm__ int32_t*>(sig_addr)));
+                    if (*sig_addr != signal) {
+                        continue;
+                    }
+                    rt_unready &= ~obit;
+                }
+                wait_owners &= ~obit;
+                __gm__ bfloat16_t* src_base = (owner == rank) ? rt_plane
+                    : reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(rt_plane, owner));
+                for (int64_t slot = 0; slot < 8; ++slot) {
+                    if (((slot_pending & (1U << slot)) != 0U) && slot_owner[slot] == static_cast<int8_t>(owner)) {
+                        const int64_t elem_off = (local_tok * 8 + slot) * kCommunicationHidden + col;
+                        AscendC::GlobalTensor<bfloat16_t> source;
+                        source.SetGlobalBuffer(src_base + elem_off, kRsChunk);
+                        AscendC::DataCopy(rt_narrow[slot * kRsChunk], source, kRsChunk);
+                        slot_pending &= ~(1U << slot);
+                    }
+                }
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+#if defined(ENABLE_KERNEL_PROF) && defined(K112824_SPLIT_PROF)
+        if (prof_acc != nullptr && vector_index == 0) {
+            t_r2_arr = AscendC::GetSystemCycle();
+        }
+#endif
+        AscendC::PipeBarrier<PIPE_V>();
+        const int64_t active_slots = (eids_ub.GetValue(local_tok * 8 + 4) < 0) ? 4 : 8;
+        AscendC::Cast(acc[0], rt_narrow[0], AscendC::RoundMode::CAST_NONE, active_slots * kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (int64_t slot = 0; slot < active_slots; ++slot) {
+            const float prob = probs_ub.GetValue(local_tok * 8 + slot);
+            AscendC::Muls(acc[slot * kRsChunk], acc[slot * kRsChunk], prob, kRsChunk);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (int64_t slot = 1; slot < active_slots; ++slot) {
+            AscendC::Add(acc[0], acc[0], acc[slot * kRsChunk], kRsChunk);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Cast(rt_narrow[0], acc[0], AscendC::RoundMode::CAST_RINT, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(acc[0], rt_narrow[0], AscendC::RoundMode::CAST_NONE, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(acc[0], acc[0], 2.5F, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(rt_narrow[0], acc[0], AscendC::RoundMode::CAST_RINT, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(acc[0], rt_narrow[0], AscendC::RoundMode::CAST_NONE, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(acc[0], acc[0], sh_acc, kRsChunk);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(buffers.narrow[0], acc[0], AscendC::RoundMode::CAST_RINT, kRsChunk);
+        CommunicationFence<AscendC::HardEvent::V_MTE3>();
+
+        const int64_t my_ag_off = local_tok * kCommunicationHidden + col;
+        AscendC::GlobalTensor<bfloat16_t> self_dst;
+        self_dst.SetGlobalBuffer((fused_next_norm ? ag_buf : output) + my_ag_off, kRsChunk);
+        AscendC::DataCopy(self_dst, buffers.narrow[0], kRsChunk);
+        uint32_t cur = static_cast<uint32_t>(local_tok) & 15U;
+        if (cur >= 15U) {
+            cur = 0U;
+        }
+        for (uint32_t p = 0U; p < 15U; ++p) {
+            const int32_t peer = (rank + static_cast<int32_t>(cur + 1U)) & 15;
+            if (++cur == 15U) {
+                cur = 0U;
+            }
+            AscendC::GlobalTensor<bfloat16_t> peer_dst;
+            peer_dst.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(ag_buf + my_ag_off, peer)),
+                kRsChunk);
+            AscendC::DataCopy(peer_dst, buffers.narrow[0], kRsChunk);
+        }
+    }
+
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SyncAll<true>();
+
+    if ((tid & 1U) == 0U) {
+        const int32_t sig_off = static_cast<int32_t>(tid >> 1U);
+        if (sig_off > 0 && sig_off < 16) {
+            const int32_t sig_peer = (rank + sig_off) & 15;
+            __gm__ int32_t* remote_sig = reinterpret_cast<__gm__ int32_t*>(
+                aclshmem_ptr(Red2AgReady(window, layout, 16, rt_epoch, rank), sig_peer));
+            *remote_sig = signal;
+            dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(remote_sig));
+        }
+    }
+
+    if (fused_next_norm) {
+        if (norm_active) {
+            uint32_t ag_wait = 0xFFFFU & ~(1U << static_cast<uint32_t>(rank));
+            const uint32_t p_shift = static_cast<uint32_t>(local_tok) & 15U;
+            while (ag_wait != 0U) {
+                uint32_t rem = (p_shift == 0U) ? ag_wait
+                    : (((ag_wait >> p_shift) | (ag_wait << (16U - p_shift))) & 0xFFFFU);
+                while (rem != 0U) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
+                    const int32_t peer = static_cast<int32_t>((bit + p_shift) & 15U);
+                    __gm__ volatile int32_t* ag_sig = Red2AgReady(window, layout, 16, rt_epoch, peer);
+                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                        const_cast<__gm__ int32_t*>(ag_sig)));
+                    if (*ag_sig == signal) {
+                        ag_wait &= ~(1U << static_cast<uint32_t>(peer));
+                    }
+                }
+            }
+        }
+    } else {
+        if (tid < 48U) {
+            const int32_t peer = static_cast<int32_t>(tid & 15U);
+            if (peer != rank) {
+                const uint32_t g = tid >> 4U;
+                const uint32_t u_rows = static_cast<uint32_t>(rows);
+                const uint32_t q_r = (u_rows * 171U) >> 9U;
+                const uint32_t rem_r = u_rows - q_r * 3U;
+                const int64_t r_beg = static_cast<int64_t>(g * q_r + ((g < rem_r) ? g : rem_r));
+                const int64_t r_end = r_beg + static_cast<int64_t>(q_r + ((g < rem_r) ? 1U : 0U));
+                if (r_beg < r_end) {
+                    __gm__ volatile int32_t* ag_sig = Red2AgReady(window, layout, 16, rt_epoch, peer);
+                    for (;;) {
+                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                            const_cast<__gm__ int32_t*>(ag_sig)));
+                        if (*ag_sig == signal) {
+                            break;
+                        }
+                    }
+                    const int64_t p_col = static_cast<int64_t>(peer) * kRsChunk;
+                    const int64_t cnt = r_end - r_beg;
+                    AscendC::GlobalTensor<bfloat16_t> src_gm, dst_gm;
+                    src_gm.SetGlobalBuffer(ag_buf + r_beg * kCommunicationHidden + p_col,
+                                           cnt * kCommunicationHidden);
+                    dst_gm.SetGlobalBuffer(output + r_beg * kCommunicationHidden + p_col,
+                                           cnt * kCommunicationHidden);
+                    AscendC::DataCopyParams cp_in{
+                        static_cast<uint16_t>(cnt),
+                        static_cast<uint16_t>(kRsChunk * sizeof(bfloat16_t) / 32),
+                        static_cast<uint16_t>((kCommunicationHidden - kRsChunk) * sizeof(bfloat16_t) / 32),
+                        0};
+                    AscendC::DataCopyParams cp_out{
+                        static_cast<uint16_t>(cnt),
+                        static_cast<uint16_t>(kRsChunk * sizeof(bfloat16_t) / 32),
+                        0,
+                        static_cast<uint16_t>((kCommunicationHidden - kRsChunk) * sizeof(bfloat16_t) / 32)};
+                    AscendC::DataCopy(buffers.narrow[0], src_gm, cp_in);
+                    CommunicationFence<AscendC::HardEvent::MTE2_MTE3>();
+                    AscendC::DataCopy(dst_gm, buffers.narrow[0], cp_out);
+                }
+            }
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SyncAll<true>();
+    }
+#if defined(ENABLE_KERNEL_PROF) && defined(K112824_SPLIT_PROF)
+    if (prof_acc != nullptr && vector_index == 0) {
+        const int64_t t_r2_end = AscendC::GetSystemCycle();
+        const int64_t c_sh = t_sh_done - t_r2_enter;
+        const int64_t c_rt = t_r2_arr - t_sh_done;
+        prof_acc[22] += (c_sh << 32) + c_rt;
+        prof_acc[23] += (t_r2_end - t_r2_arr);
+    }
+#elif defined(ENABLE_KERNEL_PROF)
+    if (prof_acc != nullptr && vector_index == 0) {
+        const int64_t t_r2_end = AscendC::GetSystemCycle();
+        prof_acc[22] += (t_r2_arr - t_r2_enter);
+        prof_acc[23] += (t_r2_end - t_r2_arr);
+    }
+#endif
+    return ag_buf;
+}
+#endif
+
 __aicore__ inline void ReduceCommunicationPayloadSlots(
     CommunicationBuffers& buffers, __gm__ uint8_t* window,
     const CommunicationLayout& layout, __gm__ bfloat16_t* partial,
@@ -798,10 +1144,15 @@ __aicore__ inline void ReduceCommunicationPayloadSlots(
         }
 #ifdef K113000_WAVE16_RED2
         if (use_wave16_red2) {
-            if (first_tile && fused_next_norm && static_cast<int64_t>(tid) < rows) {
+            const bool norm_spread = (rows <= 24);
+            const bool norm_pre = norm_spread
+                ? (((tid & 1U) == 0U) && (static_cast<int64_t>(tid >> 1U) < rows))
+                : (static_cast<int64_t>(tid) < rows);
+            const int64_t norm_t = norm_spread ? static_cast<int64_t>(tid >> 1U) : static_cast<int64_t>(tid);
+            if (first_tile && fused_next_norm && norm_pre) {
                 AscendC::GlobalTensor<bfloat16_t> res_gm;
                 res_gm.SetGlobalBuffer(
-                    const_cast<__gm__ bfloat16_t*>(next_residual) + static_cast<int64_t>(tid) * 6144,
+                    const_cast<__gm__ bfloat16_t*>(next_residual) + norm_t * 6144,
                     6144);
                 AscendC::DataCopy(
                     buffers.accumulator[27712].ReinterpretCast<bfloat16_t>(), res_gm, 6144);
