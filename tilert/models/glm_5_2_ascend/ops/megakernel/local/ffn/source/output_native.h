@@ -352,6 +352,11 @@ __aicore__ inline void TokenOutputs(
             const bool need_scale = (expert != last_expert);
             last_expert = expert;
             if (need_scale) {
+#ifdef L78_FULL_256_REPL
+                const uint32_t lslot = my_gexp[expert];
+                bias.SetGlobalBuffer(correction + static_cast<int64_t>(lslot) * kHidden, kHidden);
+                weight_scales.SetGlobalBuffer(scales + static_cast<int64_t>(lslot) * kHidden, kHidden);
+#else
                 if (mw_s != nullptr) {
                     const uint32_t lslot = my_gexp[expert];
                     if (lslot < static_cast<uint32_t>(kLocalExperts)) {
@@ -366,6 +371,7 @@ __aicore__ inline void TokenOutputs(
                     bias.SetGlobalBuffer(correction + expert * kHidden, kHidden);
                     weight_scales.SetGlobalBuffer(scales + expert * kHidden, kHidden);
                 }
+#endif
             }
             RecombineCached(held, dots, bias, row, count, kHidden, column, span, need_scale ? &weight_scales : nullptr);
             Muls(held.value, held.value, activation.GetValue(route), span);
@@ -508,6 +514,13 @@ __aicore__ inline void TokenOutputs(
                                  2 * count * kHidden);
             const bool need_scale = (expert != last_expert);
             last_expert = expert;
+#ifdef L78_FULL_256_REPL
+            const uint32_t lslot = my_gexp[expert];
+            bias.SetGlobalBuffer(correction + static_cast<int64_t>(lslot) * kHidden, kHidden);
+            if (need_scale) {
+                weight_scales.SetGlobalBuffer(scales + static_cast<int64_t>(lslot) * kHidden, kHidden);
+            }
+#else
             if (mw_s != nullptr) {
                 const uint32_t lslot = my_gexp[expert];
                 if (lslot < static_cast<uint32_t>(kLocalExperts)) {
@@ -528,6 +541,7 @@ __aicore__ inline void TokenOutputs(
                     weight_scales.SetGlobalBuffer(scales + expert * kHidden, kHidden);
                 }
             }
+#endif
             Recombine(held, dots, bias, row, count, kHidden, column, span, need_scale ? &weight_scales : nullptr);
             Muls(held.value, held.value, activation.GetValue(route), span);
             PipeBarrier<PIPE_V>();

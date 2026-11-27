@@ -966,7 +966,11 @@ __aicore__ inline void RunLayer(
                 addresses.bridge[ffn_bridge::kScaledRouted],
                 addresses.bridge[ffn_bridge::kIds],
                 addresses.bridge[ffn_bridge::kProbabilities],
+#ifdef L78_FULL_256_REPL
+                addresses.body.scratch[routed_int4::kDownTiling],
+#else
                 (layer_pw != 0ULL) ? addresses.body.scratch[routed_int4::kDownTiling] : 0ULL,
+#endif
                 prof_acc,
                 fused_next_norm,
                 fused_next_norm ? (fused_head_norm ? addresses.bridge[1] : next_step->addresses.norm.residual) : 0ULL,
@@ -995,7 +999,11 @@ __aicore__ inline void RunLayer(
                 addresses.bridge[ffn_bridge::kScaledRouted],
                 addresses.bridge[ffn_bridge::kIds],
                 addresses.bridge[ffn_bridge::kProbabilities],
+#ifdef L78_FULL_256_REPL
+                addresses.body.scratch[routed_int4::kDownTiling],
+#else
                 (layer_pw != 0ULL) ? addresses.body.scratch[routed_int4::kDownTiling] : 0ULL,
+#endif
                 prof_acc,
                 fused_next_norm,
                 fused_next_norm ? next_step->addresses.norm.residual : 0ULL,

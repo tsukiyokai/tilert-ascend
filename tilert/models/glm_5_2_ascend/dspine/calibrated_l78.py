@@ -545,6 +545,30 @@ class TpCalibratedL78Weights:
             if w2_mul is not None
             else None
         )
+        self.cal_routed_w13_mul_all = None
+        self.cal_routed_w2_mul_all = None
+        if (
+            self.world_size == 16
+            and w13_mul is not None
+            and w2_mul is not None
+            and all(
+                "cal_routed_w13_mul" in s and "cal_routed_w2_mul" in s
+                for s in ckpt_blob["shards"]
+            )
+        ):
+            ordered = sorted(
+                enumerate(ckpt_blob["shards"]),
+                key=lambda item: int(item[1].get("tp_rank", item[0])),
+            )
+            cat13 = torch.cat([s["cal_routed_w13_mul"] for _, s in ordered], dim=0)
+            cat2 = torch.cat([s["cal_routed_w2_mul"] for _, s in ordered], dim=0)
+            if int(cat13.shape[0]) == 256 and int(cat2.shape[0]) == 256:
+                self.cal_routed_w13_mul_all = cat13.to(
+                    device=dev, dtype=torch.float32
+                ).contiguous()
+                self.cal_routed_w2_mul_all = cat2.to(
+                    device=dev, dtype=torch.float32
+                ).contiguous()
 
         self.m_head_f32 = ckpt_blob["m_head_f32"].to(dtype=torch.float32).contiguous()
 
@@ -688,10 +712,17 @@ class TpCalibratedL78Weights:
             ]
 
     def fold_routed_weights(self, orig_routed: list[torch.Tensor]) -> list[torch.Tensor]:
-        if self.cal_routed_w13_mul is None or self.cal_routed_w2_mul is None:
+        use_all = (
+            int(orig_routed[1].shape[0]) == 256
+            and self.cal_routed_w13_mul_all is not None
+            and self.cal_routed_w2_mul_all is not None
+        )
+        m13_src = self.cal_routed_w13_mul_all if use_all else self.cal_routed_w13_mul
+        m2_src = self.cal_routed_w2_mul_all if use_all else self.cal_routed_w2_mul
+        if m13_src is None or m2_src is None:
             return list(orig_routed)
-        m13 = self.cal_routed_w13_mul.to(device=orig_routed[1].device, dtype=torch.float32)
-        m2 = self.cal_routed_w2_mul.to(device=orig_routed[4].device, dtype=torch.float32)
+        m13 = m13_src.to(device=orig_routed[1].device, dtype=torch.float32)
+        m2 = m2_src.to(device=orig_routed[4].device, dtype=torch.float32)
         return [
             orig_routed[0],
             (orig_routed[1].to(torch.float32) * m13).contiguous(),
@@ -2858,6 +2889,7 @@ def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
             "-DL78_ONEHOP_COMM=1",
             "-DL78_FUSE_HEAD_NORM=1",
             "-DL78_KV_ONLY_COMMIT=1",
+            "-DL78_FULL_256_REPL=1",
             "-DK11220_DENSE78_COLD=1",
         )
     else:

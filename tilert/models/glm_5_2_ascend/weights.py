@@ -678,6 +678,7 @@ def _load_moe_body(
     gate_contig: bool,
     down_contig: bool,
     preload_gate: bool,
+    full_routed: bool = False,
 ) -> tuple[tuple, tuple, tuple]:
     import torch
 
@@ -709,17 +710,18 @@ def _load_moe_body(
         sh_p + ".down_proj.weight": (slice(None), sh_out),
     }
     exp_start = rank * local_experts
-    for e_idx in range(exp_start, exp_start + local_experts):
-        ep = f"{prefix}.mlp.experts.{e_idx}"
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            names.extend(
-                [
-                    f"{ep}.{proj}.weight",
-                    f"{ep}.{proj}.weight_scale",
-                    f"{ep}.{proj}.weight_offset",
-                    f"{ep}.{proj}.scale_bias",
-                ]
-            )
+    if not full_routed:
+        for e_idx in range(exp_start, exp_start + local_experts):
+            ep = f"{prefix}.mlp.experts.{e_idx}"
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                names.extend(
+                    [
+                        f"{ep}.{proj}.weight",
+                        f"{ep}.{proj}.weight_scale",
+                        f"{ep}.{proj}.weight_offset",
+                        f"{ep}.{proj}.scale_bias",
+                    ]
+                )
     loaded = ckpt.shard_tensors(names, sels)
     for off_name in (
         sh_p + ".gate_proj.weight_offset",
@@ -787,6 +789,107 @@ def _load_moe_body(
         nd_views[f"{pfx}.sh_dn"],
         nd_views[f"{pfx}.sh_s_dn"],
     )
+
+    if full_routed:
+        del loaded
+        total_exp = 256
+        r1_cpu = torch.empty((total_exp, 4096), dtype=torch.float32)
+        r2_cpu = torch.empty((total_exp, 4096), dtype=torch.float32)
+        r4_cpu = torch.empty((total_exp, HIDDEN), dtype=torch.float32)
+        r5_cpu = torch.empty((total_exp, HIDDEN), dtype=torch.float32)
+        r0_raw, r0_u8 = _alloc_aligned(total_exp * 12582912, 512, device, zero=False)
+        r3_raw, r3_u8 = _alloc_aligned(total_exp * 6291456, 512, device, zero=False)
+        r0_base = int(r0_u8.data_ptr())
+        r3_base = int(r3_u8.data_ptr())
+        for e0 in range(0, total_exp, local_experts):
+            c_names: list[str] = []
+            for e_idx in range(e0, e0 + local_experts):
+                ep = f"{prefix}.mlp.experts.{e_idx}"
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    c_names.extend(
+                        [
+                            f"{ep}.{proj}.weight",
+                            f"{ep}.{proj}.weight_scale",
+                            f"{ep}.{proj}.weight_offset",
+                            f"{ep}.{proj}.scale_bias",
+                        ]
+                    )
+            c_loaded = ckpt.shard_tensors(c_names)
+            for local_i, e_idx in enumerate(range(e0, e0 + local_experts)):
+                ep = f"{prefix}.mlp.experts.{e_idx}"
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    _check_zero_offset(c_loaded, f"{ep}.{proj}.weight_offset")
+                w13_cpu[local_i, :, :1024].copy_(c_loaded[f"{ep}.gate_proj.weight"].t())
+                w13_cpu[local_i, :, 1024:].copy_(c_loaded[f"{ep}.up_proj.weight"].t())
+                w2_cpu[local_i].copy_(c_loaded[f"{ep}.down_proj.weight"].t())
+                r1_cpu[e_idx, :2048].copy_(
+                    c_loaded[f"{ep}.gate_proj.scale_bias"].float().reshape(-1)
+                )
+                r1_cpu[e_idx, 2048:].copy_(
+                    c_loaded[f"{ep}.up_proj.scale_bias"].float().reshape(-1)
+                )
+                r2_cpu[e_idx, :2048].copy_(
+                    c_loaded[f"{ep}.gate_proj.weight_scale"].float().reshape(-1)
+                )
+                r2_cpu[e_idx, 2048:].copy_(
+                    c_loaded[f"{ep}.up_proj.weight_scale"].float().reshape(-1)
+                )
+                r4_cpu[e_idx].copy_(c_loaded[f"{ep}.down_proj.scale_bias"].float().sum(dim=1))
+                r5_cpu[e_idx].copy_(
+                    c_loaded[f"{ep}.down_proj.weight_scale"].float().reshape(-1)
+                )
+            del c_loaded
+            c0_nz = _to_nz(w13_cpu, device).view(torch.int32)
+            if gate_contig and device.type == "npu":
+                _apply_r4_routed_contig(c0_nz, tmp_contig, 12582912, (16, 4, 4, 49152), acl)
+            c3_nz = _to_nz(w2_cpu, device).view(torch.int32)
+            if down_contig and device.type == "npu":
+                _apply_r4_routed_contig(c3_nz, tmp_contig, 6291456, (24, 4, 2, 32768), acl)
+            b0 = local_experts * 12582912
+            b3 = local_experts * 6291456
+            if device.type == "npu":
+                torch.npu.synchronize()
+                rc0 = acl.aclrtMemcpy(
+                    ctypes.c_void_p(r0_base + e0 * 12582912),
+                    b0,
+                    ctypes.c_void_p(int(c0_nz.data_ptr())),
+                    b0,
+                    3,
+                )
+                rc3 = acl.aclrtMemcpy(
+                    ctypes.c_void_p(r3_base + e0 * 6291456),
+                    b3,
+                    ctypes.c_void_p(int(c3_nz.data_ptr())),
+                    b3,
+                    3,
+                )
+                if rc0 != 0 or rc3 != 0:
+                    raise RuntimeError(f"aclrtMemcpy full_routed failed: {rc0}/{rc3}")
+            else:
+                r0_u8[e0 * 12582912 : (e0 + local_experts) * 12582912].copy_(
+                    c0_nz.view(torch.uint8).reshape(-1)
+                )
+                r3_u8[e0 * 6291456 : (e0 + local_experts) * 6291456].copy_(
+                    c3_nz.view(torch.uint8).reshape(-1)
+                )
+            del c0_nz, c3_nz
+            if device.type == "npu" and ((e0 // local_experts) & 3) == 3:
+                torch.npu.empty_cache()
+        nd_views[f"{pfx}.r1"].copy_(r1_cpu)
+        nd_views[f"{pfx}.r2"].copy_(r2_cpu)
+        nd_views[f"{pfx}.r4"].copy_(r4_cpu)
+        nd_views[f"{pfx}.r5"].copy_(r5_cpu)
+        del r1_cpu, r2_cpu, r4_cpu, r5_cpu
+        nz_holders.extend((r0_raw, r3_raw))
+        routed = (
+            r0_u8.view(torch.int32),
+            nd_views[f"{pfx}.r1"],
+            nd_views[f"{pfx}.r2"],
+            r3_u8.view(torch.int32),
+            nd_views[f"{pfx}.r4"],
+            nd_views[f"{pfx}.r5"],
+        )
+        return post, shared, routed
 
     r1_cpu = torch.empty((local_experts, 4096), dtype=torch.float32)
     r2_cpu = torch.empty((local_experts, 4096), dtype=torch.float32)
@@ -1119,10 +1222,11 @@ def _reserve_model_nd_slots(
             builder.reserve(f"{pfx}.sh_s_gu", (2 * sh_dim,), torch.float32)
             builder.reserve(f"{pfx}.sh_dn", (24, sh_dim, VALUE), torch.int8)
             builder.reserve(f"{pfx}.sh_s_dn", (HIDDEN,), torch.float32)
-            builder.reserve(f"{pfx}.r1", (local_experts, 4096), torch.float32)
-            builder.reserve(f"{pfx}.r2", (local_experts, 4096), torch.float32)
-            builder.reserve(f"{pfx}.r4", (local_experts, HIDDEN), torch.float32)
-            builder.reserve(f"{pfx}.r5", (local_experts, HIDDEN), torch.float32)
+            r_exp = 256 if (layer == DRAFT_LAYER and int(world_size) == 16) else local_experts
+            builder.reserve(f"{pfx}.r1", (r_exp, 4096), torch.float32)
+            builder.reserve(f"{pfx}.r2", (r_exp, 4096), torch.float32)
+            builder.reserve(f"{pfx}.r4", (r_exp, HIDDEN), torch.float32)
+            builder.reserve(f"{pfx}.r5", (r_exp, HIDDEN), torch.float32)
 
     if load_draft:
         builder.reserve("l78.head_w_shard", (local_vocab, HIDDEN), torch.bfloat16)
@@ -1508,6 +1612,7 @@ def build_model_arena(
             gate_contig=True,
             down_contig=True,
             preload_gate=True,
+            full_routed=(world_size == 16),
         )
         p78 = f"model.layers.{DRAFT_LAYER}"
         col_dim = HIDDEN // world_size

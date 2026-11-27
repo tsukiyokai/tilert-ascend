@@ -1787,6 +1787,11 @@ __aicore__ inline void Forward(
     const bool has_mirror = (mmeta != nullptr);
     const uint64_t* mw_ptr = has_mirror ? mw_s : nullptr;
     const bool pw_active = has_mirror;
+#elif defined(L78_FULL_256_REPL) && defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H)
+    const bool has_mirror = false;
+    const uint64_t* mw_ptr = nullptr;
+    const bool pw_active = true;
+    (void)layer_pw;
 #else
     const bool has_mirror = false;
     const uint64_t* mw_ptr = nullptr;
@@ -2297,6 +2302,52 @@ __aicore__ inline void Forward(
                 }
             }
         }
+#elif defined(L78_FULL_256_REPL) && defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H)
+        {
+            uint64_t act_bm[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+            for (int64_t i = 0; i < routes; ++i) {
+                const int32_t r_val = raw_r[i];
+                if (r_val >= 0) {
+                    const uint32_t ge = static_cast<uint32_t>(r_val) & 255U;
+                    act_bm[ge >> 6U] |= (1ULL << (ge & 63U));
+                }
+            }
+            for (uint32_t w = 0U; w < 32U; ++w) {
+                g2e_u64[w] = 0xFFFFFFFFFFFFFFFFULL;
+            }
+            if (GetBlockIdx() == own_writer) {
+                const uint32_t u64_per_rank = static_cast<uint32_t>(kLocalExperts) >> 3U;
+                for (uint32_t r = 0U; r < static_cast<uint32_t>(comm_ranks); ++r) {
+                    const uint64_t v = 0x0101010101010101ULL * r;
+                    for (uint32_t u = 0U; u < u64_per_rank; ++u) {
+                        own_u64[r * u64_per_rank + u] = v;
+                    }
+                }
+            }
+            const uint32_t r_mask = static_cast<uint32_t>(comm_ranks - 1);
+            const uint32_t u_rank = static_cast<uint32_t>(comm_rank);
+            uint32_t idx = 0U;
+            int32_t my_ecnt = 0;
+            for (uint32_t w = 0U; w < 4U; ++w) {
+                uint64_t m = act_bm[w];
+                while (m != 0ULL) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(m));
+                    const uint32_t ge = (w << 6U) | bit;
+                    const uint32_t own = idx & r_mask;
+                    if (own == u_rank && my_ecnt < static_cast<int32_t>(kLocalExperts)) {
+                        gexp_to_eidx[ge] = static_cast<int8_t>(my_ecnt);
+                        my_gexp[my_ecnt++] = static_cast<uint8_t>(ge);
+                    }
+                    if (GetBlockIdx() == own_writer) {
+                        const uint32_t sh = (ge & 7U) << 3U;
+                        own_u64[ge >> 3U] = (own_u64[ge >> 3U] & ~(0xFFULL << sh))
+                            | (static_cast<uint64_t>(own) << sh);
+                    }
+                    ++idx;
+                    m &= (m - 1ULL);
+                }
+            }
+        }
 #endif
 #endif
         int32_t cnt_arr[kLocalExperts] = {};
@@ -2507,8 +2558,8 @@ __aicore__ inline void Forward(
 #endif
             Fence<HardEvent::MTE3_V>();
         }
-#if defined(K11220_FAST_P1_V3) && defined(K11220_FAST_MIRROR_V4) && !defined(K11220_SINGLE_OWN_P1) && defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H)
-        if (GetBlockIdx() == own_writer && has_mirror) {
+#if defined(K11220_FAST_P1_V3) && (defined(K11220_FAST_MIRROR_V4) || defined(L78_FULL_256_REPL)) && !defined(K11220_SINGLE_OWN_P1) && defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H)
+        if (GetBlockIdx() == own_writer && (has_mirror || pw_active)) {
             auto own_ub64 = held.tok_out.ReinterpretCast<uint64_t>();
             for (uint32_t w = 0U; w < 32U; ++w) {
                 own_ub64.SetValue(w, own_u64[w]);
@@ -2618,44 +2669,60 @@ __aicore__ inline void Forward(
     auto gate_w_ptr = [&](uint32_t packed, int64_t expert, int64_t column) __aicore__ -> __gm__ int4b_t* {
         if (pw_active) {
             const uint32_t lslot = (packed >> 24U) & 0xFFU;
+#ifdef L78_FULL_256_REPL
+            return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[0]), (static_cast<int64_t>(lslot) * kGateUp + column) * kHidden);
+#else
             if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                 return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[0]), (static_cast<int64_t>(lslot) * kGateUp + column) * kHidden);
             }
             const int64_t ms = static_cast<int64_t>(lslot - static_cast<uint32_t>(kLocalExperts));
             return Nibbles(reinterpret_cast<__gm__ int4b_t*>(mw_s[0U]), (ms * kGateUp + column) * kHidden);
+#endif
         }
         return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[0]), (expert * kGateUp + column) * kHidden);
     };
     auto gate_s_ptr = [&](uint32_t packed, int64_t expert, int64_t column) __aicore__ -> __gm__ ScaleStorage* {
         if (pw_active) {
             const uint32_t lslot = (packed >> 24U) & 0xFFU;
+#ifdef L78_FULL_256_REPL
+            return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp + column;
+#else
             if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                 return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp + column;
             }
             const int64_t ms = static_cast<int64_t>(lslot - static_cast<uint32_t>(kLocalExperts));
             return reinterpret_cast<__gm__ ScaleStorage*>(mw_s[2U]) + ms * kGateUp + column;
+#endif
         }
         return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[2]) + expert * kGateUp + column;
     };
     auto down_w_ptr = [&](uint32_t packed, int64_t expert, int64_t column) __aicore__ -> __gm__ int4b_t* {
         if (pw_active) {
             const uint32_t lslot = (packed >> 24U) & 0xFFU;
+#ifdef L78_FULL_256_REPL
+            return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[3]), (static_cast<int64_t>(lslot) * kHidden + column) * kIntermediate);
+#else
             if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                 return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[3]), (static_cast<int64_t>(lslot) * kHidden + column) * kIntermediate);
             }
             const int64_t ms = static_cast<int64_t>(lslot - static_cast<uint32_t>(kLocalExperts));
             return Nibbles(reinterpret_cast<__gm__ int4b_t*>(mw_s[3U]), (ms * kHidden + column) * kIntermediate);
+#endif
         }
         return Nibbles(reinterpret_cast<__gm__ int4b_t*>(arguments.weights[3]), (expert * kHidden + column) * kIntermediate);
     };
     auto down_s_ptr = [&](uint32_t packed, int64_t expert, int64_t column) __aicore__ -> __gm__ ScaleStorage* {
         if (pw_active) {
             const uint32_t lslot = (packed >> 24U) & 0xFFU;
+#ifdef L78_FULL_256_REPL
+            return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[5]) + static_cast<int64_t>(lslot) * kHidden + column;
+#else
             if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                 return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[5]) + static_cast<int64_t>(lslot) * kHidden + column;
             }
             const int64_t ms = static_cast<int64_t>(lslot - static_cast<uint32_t>(kLocalExperts));
             return reinterpret_cast<__gm__ ScaleStorage*>(mw_s[5U]) + ms * kHidden + column;
+#endif
         }
         return reinterpret_cast<__gm__ ScaleStorage*>(arguments.weights[5]) + expert * kHidden + column;
     };
@@ -3066,6 +3133,10 @@ __aicore__ inline void Forward(
             __gm__ ScaleStorage* act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + expert * kGateUp;
             if (pw_active) {
                 const uint32_t lslot = my_gexp[expert];
+#ifdef L78_FULL_256_REPL
+                act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
+                act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
+#else
                 if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                     act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
                     act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
@@ -3074,6 +3145,7 @@ __aicore__ inline void Forward(
                     act_corr = reinterpret_cast<__gm__ float*>(mw_s[1U]) + ms * kGateUp;
                     act_scale = reinterpret_cast<__gm__ ScaleStorage*>(mw_s[2U]) + ms * kGateUp;
                 }
+#endif
             }
             ActivateRowFast(held, count, row, src_row,
                 ((__gm__ RoutedProduct*)arguments.scratch[kGateProduct]) + GateStorageRow(begin) * kGateUp,
@@ -3114,6 +3186,10 @@ __aicore__ inline void Forward(
                 __gm__ ScaleStorage* act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + expert * kGateUp;
                 if (pw_active) {
                     const uint32_t lslot = my_gexp[expert];
+#ifdef L78_FULL_256_REPL
+                    act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
+                    act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
+#else
                     if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                         act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
                         act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
@@ -3122,6 +3198,7 @@ __aicore__ inline void Forward(
                         act_corr = reinterpret_cast<__gm__ float*>(mw_s[1U]) + ms * kGateUp;
                         act_scale = reinterpret_cast<__gm__ ScaleStorage*>(mw_s[2U]) + ms * kGateUp;
                     }
+#endif
                 }
                 ActivateRowFast(held, count, row, src_row,
                     ((__gm__ RoutedProduct*)arguments.scratch[kGateProduct]) + GateStorageRow(begin) * kGateUp,
@@ -3158,6 +3235,10 @@ __aicore__ inline void Forward(
             __gm__ ScaleStorage* act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + expert * kGateUp;
             if (pw_active) {
                 const uint32_t lslot = my_gexp[expert];
+#ifdef L78_FULL_256_REPL
+                act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
+                act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
+#else
                 if (lslot < static_cast<uint32_t>(kLocalExperts)) {
                     act_corr = ((__gm__ float*)arguments.weights[1]) + static_cast<int64_t>(lslot) * kGateUp;
                     act_scale = ((__gm__ ScaleStorage*)arguments.weights[2]) + static_cast<int64_t>(lslot) * kGateUp;
@@ -3166,6 +3247,7 @@ __aicore__ inline void Forward(
                     act_corr = reinterpret_cast<__gm__ float*>(mw_s[1U]) + ms * kGateUp;
                     act_scale = reinterpret_cast<__gm__ ScaleStorage*>(mw_s[2U]) + ms * kGateUp;
                 }
+#endif
             }
             Activate<true>(held, count, begin,
                 ((__gm__ RoutedProduct*)arguments.scratch[kGateProduct]) + GateStorageRow(begin) * kGateUp,
