@@ -1630,28 +1630,38 @@ __aicore__ __attribute__((noinline)) void CubeMm1(
             load_ab.srcStride = 1;
             load_ab.ifTranspose = false;
 
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+            AscendC::DataCopy(a_l1[0], a_gm[0], copy_a);
+            AscendC::DataCopy(
+                b_l1[0], b_gm[static_cast<int64_t>(col_tile) * kSteps * kStage], kStage);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
 
             for (int32_t s = 0; s < kSteps; ++s) {
                 const int32_t buf = s & 1;
                 const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
-                const int64_t a_off = static_cast<int64_t>(s) * kInner;
-                const int64_t b_off =
-                    (static_cast<int64_t>(col_tile) * kSteps + s) * kStage;
-
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
-                AscendC::DataCopy(a_l1[buf * kStage], a_gm[a_off], copy_a);
-                AscendC::DataCopy(b_l1[buf * kStage], b_gm[b_off], kStage);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+                if (s + 1 < kSteps) {
+                    const int32_t nbuf = (s + 1) & 1;
+                    const event_t nev = nbuf ? EVENT_ID1 : EVENT_ID0;
+                    if (s + 1 >= 2) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                    }
+                    const int64_t na_off = static_cast<int64_t>(s + 1) * kInner;
+                    const int64_t nb_off =
+                        (static_cast<int64_t>(col_tile) * kSteps + s + 1) * kStage;
+                    AscendC::DataCopy(a_l1[nbuf * kStage], a_gm[na_off], copy_a);
+                    AscendC::DataCopy(b_l1[nbuf * kStage], b_gm[nb_off], kStage);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                }
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev);
                 AscendC::LoadData(a_l0[buf * kStage], a_l1[buf * kStage], load_ab);
                 AscendC::LoadData(b_l0[buf * kStage], b_l1[buf * kStage], load_ab);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                if (s + 2 < kSteps) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev);
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev);
@@ -1667,8 +1677,6 @@ __aicore__ __attribute__((noinline)) void CubeMm1(
             }
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
 
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
@@ -1685,7 +1693,6 @@ __aicore__ __attribute__((noinline)) void CubeMm1(
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         pipe.Reset();
     }
 }
@@ -1756,27 +1763,38 @@ __aicore__ __attribute__((noinline)) void CubeMm2Impl(
             load_b.srcStride = 1;
             load_b.ifTranspose = false;
 
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+            constexpr int32_t kTotalSteps = kSteps * kNChunks;
+            const int64_t b_base = static_cast<int64_t>(cid * kTotalSteps) * kBChunk;
+            AscendC::DataCopy(b_l1[0], b_gm[b_base], kBChunk);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
 
             for (int32_t kc = 0; kc < kSteps; ++kc) {
                 for (int32_t nt = 0; nt < kNChunks; ++nt) {
                     const int32_t step_idx = kc * kNChunks + nt;
                     const int32_t buf = step_idx & 1;
                     const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
-                    const int64_t b_off =
-                        (static_cast<int64_t>(cid * kSteps + kc) * kNChunks + nt) * kBChunk;
-
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
-                    AscendC::DataCopy(b_l1[buf * kBChunk], b_gm[b_off], kBChunk);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+                    if (step_idx + 1 < kTotalSteps) {
+                        const int32_t nbuf = (step_idx + 1) & 1;
+                        const event_t nev = nbuf ? EVENT_ID1 : EVENT_ID0;
+                        if (step_idx + 1 >= 2) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                        }
+                        AscendC::DataCopy(
+                            b_l1[nbuf * kBChunk],
+                            b_gm[b_base + static_cast<int64_t>(step_idx + 1) * kBChunk],
+                            kBChunk);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                    }
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev);
                     AscendC::LoadData(b_l0[buf * kBChunk], b_l1[buf * kBChunk], load_b);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    if (step_idx + 2 < kTotalSteps) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev);
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev);
@@ -1797,8 +1815,6 @@ __aicore__ __attribute__((noinline)) void CubeMm2Impl(
             }
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
 
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
@@ -1815,7 +1831,6 @@ __aicore__ __attribute__((noinline)) void CubeMm2Impl(
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         pipe.Reset();
     }
 }
@@ -2034,6 +2049,8 @@ __aicore__ inline void DraftWalkImpl(
 #ifdef L78_FUSE_HEAD_NORM
         const ChainStep* l78_next = has_l79 ? &l79_steps[s] : nullptr;
         const uint64_t l78_hg = has_l79 ? 0ULL : args.logit_norm_step_gm[s_idx];
+        const uint32_t head_pf_bytes =
+            static_cast<uint32_t>((args.head_valid_vocab + 31) >> 5) * 196608U;
         RunLayer(
             pipe, false, step.config, step.addresses, step.communication,
             false, 0ULL, l78_next, 0ULL, nullptr, nullptr, false, nullptr, -1, eff,
@@ -2042,7 +2059,9 @@ __aicore__ inline void DraftWalkImpl(
             has_l79 ? 0ULL : args.c2b_recs_out_gm,
             has_l79 ? 0ULL : args.c2b_act_q_gm,
             has_l79 ? 0ULL : args.c2b_act_s_gm,
-            0ULL, 0ULL, 0, 0ULL, 0U);
+            0ULL, 0ULL, 0,
+            has_l79 ? 0ULL : args.cal_head_w_q8_nz_gm,
+            has_l79 ? 0U : head_pf_bytes);
 #ifdef K11220_DENSE78_COLD
         if constexpr (kHasL79) {
             if (has_l79) {
@@ -2075,7 +2094,7 @@ __aicore__ inline void DraftWalkImpl(
         const ChainStep& head_step = step;
         const bool skip_head_stage1 = false;
 #endif
-        dspine_shared::Publish();
+        AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::SyncAll<false>();
         if (cur_sync != sync_base) {
             SetSyncBaseAddr(sync_base);
@@ -2339,27 +2358,38 @@ __aicore__ __attribute__((noinline)) void CubeFc3l(
             load_b.srcStride = 1;
             load_b.ifTranspose = false;
 
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+
+            constexpr int32_t kTotalSteps = kSteps * kNChunks;
+            const int64_t b_base = static_cast<int64_t>(cid * kTotalSteps) * kBChunk;
+            AscendC::DataCopy(b_l1[0], b_gm[b_base], kBChunk);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
 
             for (int32_t kc = 0; kc < kSteps; ++kc) {
                 for (int32_t nt = 0; nt < kNChunks; ++nt) {
                     const int32_t step_idx = kc * kNChunks + nt;
                     const int32_t buf = step_idx & 1;
                     const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
-                    const int64_t b_off =
-                        (static_cast<int64_t>(cid * kSteps + kc) * kNChunks + nt) * kBChunk;
-
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
-                    AscendC::DataCopy(b_l1[buf * kBChunk], b_gm[b_off], kBChunk);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+                    if (step_idx + 1 < kTotalSteps) {
+                        const int32_t nbuf = (step_idx + 1) & 1;
+                        const event_t nev = nbuf ? EVENT_ID1 : EVENT_ID0;
+                        if (step_idx + 1 >= 2) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                        }
+                        AscendC::DataCopy(
+                            b_l1[nbuf * kBChunk],
+                            b_gm[b_base + static_cast<int64_t>(step_idx + 1) * kBChunk],
+                            kBChunk);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                    }
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev);
                     AscendC::LoadData(b_l0[buf * kBChunk], b_l1[buf * kBChunk], load_b);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    if (step_idx + 2 < kTotalSteps) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev);
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev);
@@ -2380,8 +2410,6 @@ __aicore__ __attribute__((noinline)) void CubeFc3l(
             }
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
 
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
@@ -2398,7 +2426,6 @@ __aicore__ __attribute__((noinline)) void CubeFc3l(
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
         pipe.Reset();
     }
 }
@@ -2820,6 +2847,10 @@ def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
             "-DK112860_KNOWN_RED1_EPOCH=1",
             "-DK113000_BRIDGE_GATE_OVERLAP=1",
             "-DK113000_WAVE16_RED2=1",
+            "-DK113100_TP16_PROLOG_MM4_BAL=1",
+            "-DK113100_TP16_PROLOG_CUBE_SYNC=1",
+            "-DK113320_TP16_PARAIV_16=1",
+            "-DK112516_SFA_V2=1",
             "-DL78_ONEHOP_COMM=1",
             "-DL78_FUSE_HEAD_NORM=1",
             "-DK11220_DENSE78_COLD=1",

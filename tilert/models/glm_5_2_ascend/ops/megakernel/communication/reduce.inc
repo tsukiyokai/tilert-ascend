@@ -770,41 +770,46 @@ __aicore__ inline void ReduceCommunicationPayloadSlots(
         }
 #endif
 #ifdef K112830_FAST_POLL_RED2
-        while (wait_owners != 0U) {
-            if ((wait_owners & rt_unready) != 0U) {
-                uint32_t rt_chk = rt_unready;
-                refresh_sigs(rt_chk, rt_epoch, signal);
-                rt_unready = rt_chk;
-            }
-            const uint32_t issue_owners = wait_owners & ~rt_unready;
-            if (issue_owners == 0U) {
-                continue;
-            }
-#ifdef K113000_WAVE16_RED2
-            for (int64_t s = 0; s < 8; ++s) {
-                const int64_t slot = use_wave16_red2 ? ((s + static_cast<int64_t>(tid)) & 7) : s;
-#else
-            for (int64_t slot = 0; slot < 8; ++slot) {
-#endif
-                if ((slot_pending & (1U << slot)) != 0U) {
-                    const int32_t owner = static_cast<int32_t>(slot_owner[slot]);
-                    if ((issue_owners & (1U << static_cast<uint32_t>(owner))) != 0U) {
+        {
+            const uint32_t o_shift = tid & static_cast<uint32_t>(ranks - 1);
+            const uint32_t o_mask = (ranks >= 32) ? 0xFFFFFFFFU : ((1U << static_cast<uint32_t>(ranks)) - 1U);
+            while (wait_owners != 0U) {
+                uint32_t rem = (o_shift == 0U) ? wait_owners
+                    : (((wait_owners >> o_shift) | (wait_owners << (static_cast<uint32_t>(ranks) - o_shift))) & o_mask);
+                while (rem != 0U) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
+                    const int32_t owner = static_cast<int32_t>((bit + o_shift) & static_cast<uint32_t>(ranks - 1));
+                    const uint32_t obit = 1U << static_cast<uint32_t>(owner);
+                    if ((rt_unready & obit) != 0U) {
+                        __gm__ volatile int32_t* sig_addr =
+                            CommunicationReady(window, layout, ranks, rt_epoch, owner);
+                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                            const_cast<__gm__ int32_t*>(sig_addr)));
+                        if (*sig_addr != signal) {
+                            continue;
+                        }
+                        rt_unready &= ~obit;
+                    }
+                    wait_owners &= ~obit;
 #ifdef K112808_PULL_RED2
-                        __gm__ bfloat16_t* src_base = (owner == rank) ? rt_plane : reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(rt_plane, owner));
+                    __gm__ bfloat16_t* src_base = (owner == rank) ? rt_plane : reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(rt_plane, owner));
 #elif defined(K11150_SIP_RELAY_RED2)
-                        __gm__ bfloat16_t* src_base = (((owner ^ rank) & 1) == 0) ? rt_plane : rt_twin_plane;
+                    __gm__ bfloat16_t* src_base = (((owner ^ rank) & 1) == 0) ? rt_plane : rt_twin_plane;
 #else
-                        __gm__ bfloat16_t* src_base = (owner == rank) ? partial : rt_plane;
+                    __gm__ bfloat16_t* src_base = (owner == rank) ? partial : rt_plane;
 #endif
-                        const int64_t elem_off = (local_tok * 8 + slot) * kCommunicationHidden + col;
-                        AscendC::GlobalTensor<bfloat16_t> source;
-                        source.SetGlobalBuffer(src_base + elem_off, chunk);
-                        AscendC::DataCopy(rt_narrow[slot * chunk], source, chunk);
-                        slot_pending &= ~(1U << slot);
+                    for (int64_t slot = 0; slot < 8; ++slot) {
+                        if (((slot_pending & (1U << slot)) != 0U) && slot_owner[slot] == static_cast<int8_t>(owner)) {
+                            const int64_t elem_off = (local_tok * 8 + slot) * kCommunicationHidden + col;
+                            AscendC::GlobalTensor<bfloat16_t> source;
+                            source.SetGlobalBuffer(src_base + elem_off, chunk);
+                            AscendC::DataCopy(rt_narrow[slot * chunk], source, chunk);
+                            slot_pending &= ~(1U << slot);
+                        }
                     }
                 }
             }
-            wait_owners &= ~issue_owners;
         }
 #else
         while (wait_owners != 0U) {

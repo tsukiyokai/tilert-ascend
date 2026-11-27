@@ -409,58 +409,54 @@ __aicore__ inline void Inline1HopEmbPush(
         Fence<HardEvent::MTE2_S>();
 
         const int32_t aiv = GetBlockIdx();
-        const int32_t peers = kDspineWorldSize - 1;
-        const int32_t total_tasks = b_rows * peers;
-        bool need_dsb = false;
-        bool rem_pushed = false;
+        int32_t own_rows[32];
+        int64_t own_toks[32];
+        int32_t n_own = 0;
         for (int32_t r = 0; r < b_rows; ++r) {
             const int64_t tok = ub_toks.GetValue(r);
             if (tok >= vocab_start && tok < vocab_end) {
-                for (int32_t c = aiv; c < 12; c += 48) {
-                    const int64_t off = c * 512;
-                    DataCopy(ub_bf16, g_emb[(tok - vocab_start) * 6144 + off], 512);
-                    Fence<HardEvent::MTE2_MTE3>();
-                    DataCopy(g_out[r * 6144 + off], ub_bf16, 512);
-                    Fence<HardEvent::MTE3_MTE2>();
-                    need_dsb = true;
-                }
+                own_rows[n_own] = r;
+                own_toks[n_own] = tok;
+                ++n_own;
             }
         }
-        for (int32_t task = aiv; task < total_tasks; task += 48) {
-            const int32_t r = task / peers;
-            const int64_t tok = ub_toks.GetValue(r);
-            if (tok >= vocab_start && tok < vocab_end) {
-                const int32_t p_off = 1 + (task % peers);
-                const int32_t peer = (rank + p_off) % kDspineWorldSize;
+        if (n_own == 0) {
+            return;
+        }
+        const int32_t grp = aiv >> 4;
+        const int32_t sub = aiv & 15;
+        bool rem_pushed = false;
+        if (sub < kDspineWorldSize) {
+            for (int32_t oi = grp; oi < n_own; oi += 3) {
+                const int32_t r = own_rows[oi];
+                const int64_t tok = own_toks[oi];
                 DataCopy(ub_bf16, g_emb[(tok - vocab_start) * 6144], 6144);
                 Fence<HardEvent::MTE2_MTE3>();
-                __gm__ bfloat16_t* rem_emb = reinterpret_cast<__gm__ bfloat16_t*>(
-                    aclshmem_ptr(DspinePayloadPtr(comm_win_gm, ep_emb, 0), peer))
-                    + static_cast<int64_t>(r) * 6144;
-                GlobalTensor<bfloat16_t> g_rem;
-                g_rem.SetGlobalBuffer(rem_emb, 6144);
-                DataCopy(g_rem, ub_bf16, 6144);
+                if (sub == 0) {
+                    DataCopy(g_out[r * 6144], ub_bf16, 6144);
+                } else {
+                    const int32_t peer = (rank + sub) & (kDspineWorldSize - 1);
+                    __gm__ bfloat16_t* rem_emb = reinterpret_cast<__gm__ bfloat16_t*>(
+                        aclshmem_ptr(DspinePayloadPtr(comm_win_gm, ep_emb, 0), peer))
+                        + static_cast<int64_t>(r) * 6144;
+                    GlobalTensor<bfloat16_t> g_rem;
+                    g_rem.SetGlobalBuffer(rem_emb, 6144);
+                    DataCopy(g_rem, ub_bf16, 6144);
+                    rem_pushed = true;
+                }
                 Fence<HardEvent::MTE3_MTE2>();
-                need_dsb = true;
-                rem_pushed = true;
             }
         }
-        if (need_dsb) {
-            PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
-        }
+        PipeBarrier<PIPE_ALL>();
         if (rem_pushed) {
-            for (int32_t task = aiv; task < total_tasks; task += 48) {
-                const int32_t r = task / peers;
-                const int64_t tok = ub_toks.GetValue(r);
-                if (tok >= vocab_start && tok < vocab_end) {
-                    const int32_t p_off = 1 + (task % peers);
-                    const int32_t peer = (rank + p_off) % kDspineWorldSize;
-                    __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
-                        aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_emb, r), peer));
-                    *rem_sig = static_cast<int32_t>(ep_emb);
-                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
-                }
+            DataSyncBarrier<MemDsbT::DDR>();
+            const int32_t peer = (rank + sub) & (kDspineWorldSize - 1);
+            for (int32_t oi = grp; oi < n_own; oi += 3) {
+                const int32_t r = own_rows[oi];
+                __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_emb, r), peer));
+                *rem_sig = static_cast<int32_t>(ep_emb);
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
             }
         }
     }
@@ -542,11 +538,10 @@ __aicore__ inline void Inline1HopEmbRecvRotSq(
             Fence<HardEvent::MTE3_S>();
         }
         PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
         SyncAll<true>();
 
         if (aiv >= 1 && aiv < kDspineWorldSize) {
-            const int32_t peer = (rank + aiv) % kDspineWorldSize;
+            const int32_t peer = (rank + aiv) & (kDspineWorldSize - 1);
             GlobalTensor<float> g_lsq, g_rsq;
             g_lsq.SetGlobalBuffer(loc_sq_base + static_cast<int64_t>(rank) * 16, 16);
             __gm__ float* rem_sq = reinterpret_cast<__gm__ float*>(
@@ -629,7 +624,6 @@ __aicore__ inline void Inline1HopEmbRecvRotSq(
             DataCopy(g_sq_out, ub_sum, 8);
         }
         PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
         SyncAll<true>();
     }
 }
@@ -647,7 +641,6 @@ __aicore__ inline void Inline1HopRsAgBf16(
         const int32_t aiv = GetBlockIdx();
         constexpr int32_t kShard = kDspineShardDim;
         constexpr int32_t kSubCols = 128;
-        const int32_t slice_elems = eff * kShard;
         const int32_t sub_elems = eff * kSubCols;
 
         TBuf<TPosition::VECCALC> b_stage, b_acc;
@@ -660,8 +653,9 @@ __aicore__ inline void Inline1HopRsAgBf16(
         g_part.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(partial_gm), eff * 6144);
         g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm), eff * 6144);
 
-        const int32_t t_grp = aiv / 3;
-        const int32_t sub = aiv % 3;
+        const uint32_t ua = static_cast<uint32_t>(aiv);
+        const int32_t t_grp = static_cast<int32_t>((ua * 683U) >> 11U);
+        const int32_t sub = aiv - t_grp * 3;
         const int32_t rs_peer = (rank + t_grp) & 15;
         if (rs_peer != rank) {
             const DataCopyParams pack_p{
@@ -691,39 +685,43 @@ __aicore__ inline void Inline1HopRsAgBf16(
             const int32_t k8 = aiv & 7;
             constexpr int32_t kCols = 16;
             const int32_t c_elems = eff * kCols;
-
-            for (int32_t p = 0; p < 16; ++p) {
-                if (p == rank) {
-                    const DataCopyParams cp_loc{
-                        static_cast<uint16_t>(eff),
-                        1U,
-                        static_cast<uint16_t>((6144 - kCols) * 2 / 32),
-                        0U};
-                    DataCopy(stage, g_part[rank * kShard + s_sub * kSubCols + k8 * kCols], cp_loc);
-                } else {
+            const DataCopyParams cp_loc{
+                static_cast<uint16_t>(eff),
+                1U,
+                static_cast<uint16_t>((6144 - kCols) * 2 / 32),
+                0U};
+            const DataCopyParams cp_rs{
+                static_cast<uint16_t>(eff),
+                1U,
+                static_cast<uint16_t>((kSubCols - kCols) * 2 / 32),
+                0U};
+            DataCopy(stage[0], g_part[rank * kShard + s_sub * kSubCols + k8 * kCols], cp_loc);
+            Fence<HardEvent::MTE2_V>();
+            Cast(acc[rank * c_elems], stage[0], RoundMode::CAST_NONE, c_elems);
+            Fence<HardEvent::V_MTE2>();
+            const int32_t sig_val = static_cast<int32_t>(epoch);
+            uint32_t pend = 0xFFFFU ^ (1U << rank);
+            while (pend != 0U) {
+                uint32_t rem = pend;
+                while (rem != 0U) {
+                    const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
                     __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, epoch, p * 3 + s_sub);
-                    while (true) {
-                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
-                            const_cast<__gm__ int32_t*>(sig)));
-                        if (*sig == static_cast<int32_t>(epoch)) {
-                            break;
-                        }
+                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                        const_cast<__gm__ int32_t*>(sig)));
+                    if (*sig == sig_val) {
+                        __gm__ bfloat16_t* loc_rs = reinterpret_cast<__gm__ bfloat16_t*>(
+                            DspinePayloadPtr(comm_win_gm, epoch, p))
+                            + static_cast<int64_t>(s_sub) * sub_elems;
+                        GlobalTensor<bfloat16_t> g_rs;
+                        g_rs.SetGlobalBuffer(loc_rs, sub_elems);
+                        DataCopy(stage[0], g_rs[k8 * kCols], cp_rs);
+                        Fence<HardEvent::MTE2_V>();
+                        Cast(acc[p * c_elems], stage[0], RoundMode::CAST_NONE, c_elems);
+                        Fence<HardEvent::V_MTE2>();
+                        pend &= ~(1U << p);
                     }
-                    __gm__ bfloat16_t* loc_rs = reinterpret_cast<__gm__ bfloat16_t*>(
-                        DspinePayloadPtr(comm_win_gm, epoch, p))
-                        + static_cast<int64_t>(s_sub) * sub_elems;
-                    GlobalTensor<bfloat16_t> g_rs;
-                    g_rs.SetGlobalBuffer(loc_rs, sub_elems);
-                    const DataCopyParams cp_rs{
-                        static_cast<uint16_t>(eff),
-                        1U,
-                        static_cast<uint16_t>((kSubCols - kCols) * 2 / 32),
-                        0U};
-                    DataCopy(stage, g_rs[k8 * kCols], cp_rs);
                 }
-                Fence<HardEvent::MTE2_V>();
-                Cast(acc[p * c_elems], stage, RoundMode::CAST_NONE, c_elems);
-                Fence<HardEvent::V_MTE2>();
             }
             PipeBarrier<PIPE_V>();
             for (int32_t k = 0; k < 8; ++k) {
@@ -740,17 +738,16 @@ __aicore__ inline void Inline1HopRsAgBf16(
             PipeBarrier<PIPE_V>();
             Add(acc[0], acc[0], acc[c_elems], c_elems);
             PipeBarrier<PIPE_V>();
-            Cast(stage, acc[0], RoundMode::CAST_RINT, c_elems);
+            Cast(stage[0], acc[0], RoundMode::CAST_RINT, c_elems);
             Fence<HardEvent::V_MTE3>();
             const DataCopyParams st_loc{
                 static_cast<uint16_t>(eff),
                 1U,
                 0U,
                 static_cast<uint16_t>((6144 - kCols) * 2 / 32)};
-            DataCopy(g_out[rank * kShard + s_sub * kSubCols + k8 * kCols], stage, st_loc);
+            DataCopy(g_out[rank * kShard + s_sub * kSubCols + k8 * kCols], stage[0], st_loc);
         }
         PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
         SyncAll<true>();
 
         if (rs_peer != rank) {
@@ -798,7 +795,6 @@ __aicore__ inline void Inline1HopRsAgBf16(
             DataCopy(g_out[rs_peer * kShard + sub * kSubCols], stage[4096], sc_ag);
         }
         PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
         SyncAll<true>();
     }
 }
@@ -1066,8 +1062,11 @@ __aicore__ inline void RunBeamStepV3(
                 DataCopy(g_si, ub_i64, 8);
                 DataCopy(g_slp, ub_f32, 8);
             }
-            (void)intra_die;
-            Publish();
+            if (intra_die) {
+                PipeBarrier<PIPE_ALL>();
+            } else {
+                Publish();
+            }
             return;
         }
 
@@ -1123,11 +1122,13 @@ __aicore__ inline void RunBeamStepV3(
                     reinterpret_cast<__gm__ int32_t*>(l79_indices_buf_gm), b_next * idx_stride);
             }
             auto ub_idx = ub_bf16.ReinterpretCast<int32_t>();
-            const int32_t chunks_per_row = k_sfa / 64;
+            const int32_t chunks_per_row = k_sfa >> 6;
+            const int32_t c_mask = chunks_per_row - 1;
+            const int32_t c_shift = (chunks_per_row == 16) ? 4 : ((chunks_per_row == 32) ? 5 : 3);
             const int32_t total_chunks = b_next * chunks_per_row;
             for (int32_t task = aiv; task < total_chunks; task += 48) {
-                const int32_t r = task / chunks_per_row;
-                const int32_t ch = task % chunks_per_row;
+                const int32_t r = task >> c_shift;
+                const int32_t ch = task & c_mask;
                 const int64_t pre_off = static_cast<int64_t>(ch) * 64;
                 DataCopy(ub_idx, g_pre[pre_off], 64);
                 if (ch == chunks_per_row - 1) {
@@ -1245,7 +1246,11 @@ __aicore__ inline void RunBeamStepV3(
                 DataCopyPad(g_ppars[0], ub_i64[80], DataCopyExtParams{
                     1, static_cast<uint32_t>(n_init * sizeof(int64_t)), 0, 0, 0});
             }
-            Publish();
+            if (intra_die) {
+                PipeBarrier<PIPE_ALL>();
+            } else {
+                Publish();
+            }
             return;
         }
 
@@ -1438,7 +1443,11 @@ __aicore__ inline void RunBeamStepV3(
                 }
             }
         }
-        Publish();
+        if (intra_die) {
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            Publish();
+        }
 
         if (b_next > 0) {
             SyncAll<true>();
@@ -1468,9 +1477,10 @@ __aicore__ inline void RunBeamStepV3(
                     reinterpret_cast<__gm__ bfloat16_t*>(eshr_cos_gm), b_next * 64);
 
                 if (aiv < b_next * 12) {
-                    const int32_t dst_r = aiv / 12;
+                    const uint32_t ua = static_cast<uint32_t>(aiv);
+                    const int32_t dst_r = static_cast<int32_t>((ua * 683U) >> 13U);
                     const int64_t src_r = ub_i64.GetValue(dst_r);
-                    const int64_t col = static_cast<int64_t>(aiv % 12) * 512;
+                    const int64_t col = static_cast<int64_t>(aiv - dst_r * 12) * 512;
                     DataCopy(ub_bf16, g_recd[src_r * 6144 + col], 512);
                     Fence<HardEvent::MTE2_MTE3>();
                     DataCopy(g_arec[dst_r * 6144 + col], ub_bf16, 512);
@@ -1502,7 +1512,7 @@ __aicore__ inline void RunBeamStepV3(
                         reinterpret_cast<__gm__ int32_t*>(l79_indices_buf_gm), b_next * idx_stride);
                 }
                 auto ub_idx = ub_bf16.ReinterpretCast<int32_t>();
-                const int32_t chunks_per_row = k_sfa / 64;
+                const int32_t chunks_per_row = k_sfa >> 6;
                 const int32_t n_causal = d + 1;
                 if (prefix_tail_only && n_causal <= 64) {
                     const int64_t pre_off = static_cast<int64_t>(chunks_per_row - 1) * 64;
@@ -1526,10 +1536,13 @@ __aicore__ inline void RunBeamStepV3(
                         Fence<HardEvent::MTE3_MTE2>();
                     }
                 } else {
+                    const int32_t c_mask = chunks_per_row - 1;
+                    const int32_t c_shift =
+                        (chunks_per_row == 16) ? 4 : ((chunks_per_row == 32) ? 5 : 3);
                     const int32_t total_chunks = b_next * chunks_per_row;
                     for (int32_t task = aiv; task < total_chunks; task += 48) {
-                        const int32_t r = task / chunks_per_row;
-                        const int32_t ch = task % chunks_per_row;
+                        const int32_t r = task >> c_shift;
+                        const int32_t ch = task & c_mask;
                         const int64_t pre_off = static_cast<int64_t>(ch) * 64;
                         DataCopy(ub_idx, g_pre[pre_off], 64);
                         if (ch == chunks_per_row - 1) {
@@ -1558,7 +1571,11 @@ __aicore__ inline void RunBeamStepV3(
                     }
                 }
             }
-            Publish();
+            if (intra_die) {
+                PipeBarrier<PIPE_ALL>();
+            } else {
+                Publish();
+            }
         }
     }
 }
@@ -1929,8 +1946,11 @@ __aicore__ inline void RunBuildTreeV3(
                     uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(g_mc2);
             }
         }
-        (void)intra_die;
-        Publish();
+        if (intra_die) {
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            Publish();
+        }
 
         if (num_rope_dsts > 0) {
             SyncAll<true>();
@@ -1989,8 +2009,9 @@ __aicore__ inline void RunStep3cPrologPackEmbedPart(
 
         const int32_t aiv = GetBlockIdx();
         if (aiv < b_rows * 12) {
-            const int32_t r_idx = aiv / 12;
-            const int64_t col = static_cast<int64_t>(aiv % 12) * 512;
+            const uint32_t ua = static_cast<uint32_t>(aiv);
+            const int32_t r_idx = static_cast<int32_t>((ua * 683U) >> 13U);
+            const int64_t col = static_cast<int64_t>(aiv - r_idx * 12) * 512;
             const int64_t tok = ub_toks.GetValue(r_idx);
             if (tok >= vocab_start && tok < vocab_end) {
                 DataCopy(ub_bf16, g_emb[(tok - vocab_start) * 6144 + col], 512);
@@ -2005,9 +2026,11 @@ __aicore__ inline void RunStep3cPrologPackEmbedPart(
         }
 
         if (!skip_rot_zero) {
+            constexpr int32_t kWsShift = (kDspineWorldSize == 16) ? 4 : 3;
+            constexpr int32_t kWsMask = kDspineWorldSize - 1;
             for (int32_t task = aiv; task < b_rows * kDspineWorldSize; task += 48) {
-                const int32_t r_idx = task / kDspineWorldSize;
-                const int32_t s_rk = task % kDspineWorldSize;
+                const int32_t r_idx = task >> kWsShift;
+                const int32_t s_rk = task & kWsMask;
                 if (s_rk != rank) {
                     const int64_t dst_off = static_cast<int64_t>(b_rows + r_idx) * 6144
                         + static_cast<int64_t>(s_rk) * kDspineShardDim;
@@ -2020,8 +2043,11 @@ __aicore__ inline void RunStep3cPrologPackEmbedPart(
                 }
             }
         }
-        (void)intra_die;
-        Publish();
+        if (intra_die) {
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            Publish();
+        }
     }
 }
 
@@ -2511,7 +2537,7 @@ __aicore__ inline void RunDraftHeadTopk(
                 DataCopyExtParams copy_sc{1, 4, 0, 0, 0};
                 DataCopyPad(g_sc[aiv], ub_sc, copy_sc);
             }
-            Publish();
+            PipeBarrier<PIPE_ALL>();
         }
 
         SyncAll<false>();
@@ -2608,8 +2634,9 @@ __aicore__ inline void RunDraftHeadTopk(
                     const int32_t bi = b_iter & 1;
                     const event_t b_ev = bi ? EVENT_ID1 : EVENT_ID0;
                     if (b_iter + 1 < total_b_tiles) {
-                        const int32_t nxt_kc = (b_iter + 1) / n_chunks;
-                        const int32_t nxt_nb = ((b_iter + 1) % n_chunks) * kN32Sub;
+                        const bool same_kc = (nb_idx + 1 < n_chunks);
+                        const int32_t nxt_kc = same_kc ? kc : (kc + 1);
+                        const int32_t nxt_nb = same_kc ? ((nb_idx + 1) * kN32Sub) : 0;
                         const int32_t nxt_cnt =
                             (my_b - nxt_nb < kN32Sub) ? (my_b - nxt_nb) : kN32Sub;
                         const int32_t nbi = (b_iter + 1) & 1;
@@ -2690,7 +2717,7 @@ __aicore__ inline void RunDraftHeadTopk(
             SetFlag<HardEvent::FIX_M>(EVENT_ID0);
             WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
         }
-        Publish();
+        PipeBarrier<PIPE_ALL>();
     }
 
     SyncAll<false>();
@@ -2701,9 +2728,27 @@ __aicore__ inline void RunDraftHeadTopk(
 
     if ASCEND_IS_AIV {
         const int32_t aiv = GetBlockIdx();
-        const int32_t aivs_per_row = 48 / eff;
-        const int32_t r_idx = aiv / aivs_per_row;
-        const int32_t sub = aiv % aivs_per_row;
+        const uint32_t uaiv = static_cast<uint32_t>(aiv);
+        int32_t aivs_per_row = 48;
+        int32_t r_idx = 0;
+        int32_t sub = aiv;
+        if (eff == 2) {
+            aivs_per_row = 24;
+            r_idx = (aiv >= 24) ? 1 : 0;
+            sub = aiv - r_idx * 24;
+        } else if (eff == 4) {
+            aivs_per_row = 12;
+            r_idx = static_cast<int32_t>((uaiv * 683U) >> 13U);
+            sub = aiv - r_idx * 12;
+        } else if (eff == 3) {
+            aivs_per_row = 16;
+            r_idx = aiv >> 4;
+            sub = aiv & 15;
+        } else if (eff > 1) {
+            aivs_per_row = 48 / eff;
+            r_idx = aiv / aivs_per_row;
+            sub = aiv - r_idx * aivs_per_row;
+        }
         const int32_t chunk =
             (((vocab_valid + aivs_per_row - 1) / aivs_per_row) + 63) & ~63;
         const int32_t col_begin = sub * chunk;
@@ -2847,7 +2892,7 @@ __aicore__ inline void RunDraftHeadTopk(
         if (comm_win_gm != 0ULL && explicit_epoch == 0U && aiv < ranks) {
             epoch = DspineReadSeq(comm_win_gm) + 1U;
         }
-        Publish();
+        PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
 
         if (aiv < ranks) {
@@ -2932,9 +2977,9 @@ __aicore__ inline void RunDraftHeadTopk(
                 if (explicit_epoch == 0U) {
                     DspineWriteSeq(comm_win_gm, epoch);
                 }
-                Publish();
+                PipeBarrier<PIPE_ALL>();
             } else {
-                const int32_t peer = (rank + aiv) % ranks;
+                const int32_t peer = (rank + aiv) & (ranks - 1);
                 GlobalTensor<float> g_rem;
                 g_rem.SetGlobalBuffer(
                     reinterpret_cast<__gm__ float*>(
@@ -2967,7 +3012,7 @@ __aicore__ inline void RunDraftHeadTopk(
                 Fence<HardEvent::MTE2_MTE3>();
                 DataCopy(g_gout[peer * 64], ub_out[64], 64);
                 Fence<HardEvent::MTE3_S>();
-                Publish();
+                PipeBarrier<PIPE_ALL>();
             }
         }
         if (comm_win_gm == 0ULL) {
@@ -5623,30 +5668,39 @@ __aicore__ inline void RunCommitMmK128(
                 load_ab.srcStride = 1;
                 load_ab.ifTranspose = false;
 
-                SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-                SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID1);
+
+                DataCopy(a_l1[0], a_gm[static_cast<int64_t>(r0) * KHidden], copy_a);
+                DataCopy(b_l1[0], b_gm[static_cast<int64_t>(col_tile) * kSteps * kStage], kStage);
+                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
 
                 for (int32_t s = 0; s < kSteps; ++s) {
                     const int32_t buf = s & 1;
                     const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
-                    const int64_t a_off =
-                        static_cast<int64_t>(r0) * KHidden
-                        + static_cast<int64_t>(s) * kInner;
-                    const int64_t b_off =
-                        (static_cast<int64_t>(col_tile) * kSteps + s) * kStage;
-
-                    WaitFlag<HardEvent::MTE1_MTE2>(ev);
-                    DataCopy(a_l1[buf * kStage], a_gm[a_off], copy_a);
-                    DataCopy(b_l1[buf * kStage], b_gm[b_off], kStage);
-                    SetFlag<HardEvent::MTE2_MTE1>(ev);
+                    if (s + 1 < kSteps) {
+                        const int32_t nbuf = (s + 1) & 1;
+                        const event_t nev = nbuf ? EVENT_ID1 : EVENT_ID0;
+                        if (s + 1 >= 2) {
+                            WaitFlag<HardEvent::MTE1_MTE2>(nev);
+                        }
+                        const int64_t na_off =
+                            static_cast<int64_t>(r0) * KHidden
+                            + static_cast<int64_t>(s + 1) * kInner;
+                        const int64_t nb_off =
+                            (static_cast<int64_t>(col_tile) * kSteps + s + 1) * kStage;
+                        DataCopy(a_l1[nbuf * kStage], a_gm[na_off], copy_a);
+                        DataCopy(b_l1[nbuf * kStage], b_gm[nb_off], kStage);
+                        SetFlag<HardEvent::MTE2_MTE1>(nev);
+                    }
 
                     WaitFlag<HardEvent::MTE2_MTE1>(ev);
                     WaitFlag<HardEvent::M_MTE1>(ev);
                     LoadData(a_l0[buf * kStage], a_l1[buf * kStage], load_ab);
                     LoadData(b_l0[buf * kStage], b_l1[buf * kStage], load_ab);
-                    SetFlag<HardEvent::MTE1_MTE2>(ev);
+                    if (s + 2 < kSteps) {
+                        SetFlag<HardEvent::MTE1_MTE2>(ev);
+                    }
                     SetFlag<HardEvent::MTE1_M>(ev);
 
                     WaitFlag<HardEvent::MTE1_M>(ev);
@@ -5662,8 +5716,6 @@ __aicore__ inline void RunCommitMmK128(
                 }
                 WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
                 WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
-                WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
 
                 SetFlag<HardEvent::M_FIX>(EVENT_ID0);
                 WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
@@ -5750,8 +5802,10 @@ __aicore__ inline void RunCommitFused(
     }
 
     uint32_t seq = 0U;
-    int32_t own_rows[20];
-    int64_t row_toks[20];
+    int32_t own_rows[64];
+    int64_t row_toks[64];
+    int32_t own_list[64];
+    int32_t n_own = 0;
     if ASCEND_IS_AIV {
         seq = DspineReadSeq(comm_win_gm);
         DcciRange(target_toks_gm, width * 8);
@@ -5766,7 +5820,11 @@ __aicore__ inline void RunCommitFused(
             }
             const int64_t tok = tt_ptr[rid];
             row_toks[r] = tok;
-            own_rows[r] = (tok >= vocab_start && tok < vocab_end) ? 1 : 0;
+            const int32_t owned = (tok >= vocab_start && tok < vocab_end) ? 1 : 0;
+            own_rows[r] = owned;
+            if (owned != 0) {
+                own_list[n_own++] = r;
+            }
         }
         const int32_t aiv = GetBlockIdx();
         const uint32_t ep_emb = seq + 1U;
@@ -5786,8 +5844,9 @@ __aicore__ inline void RunCommitFused(
             static_cast<int64_t>(2 * m_buf_cap) * 6144);
 
         for (int32_t task = aiv; task < count * 12; task += 48) {
-            const int32_t r_idx = task / 12;
-            const int64_t col = static_cast<int64_t>(task % 12) * 512;
+            const uint32_t ut = static_cast<uint32_t>(task);
+            const uint32_t r_idx = (ut * 683U) >> 13U;
+            const int64_t col = static_cast<int64_t>(ut - r_idx * 12U) * 512;
             int64_t rid = c_ptr[3 + r_idx];
             if (rid < 0) {
                 rid = 0;
@@ -5800,49 +5859,40 @@ __aicore__ inline void RunCommitFused(
             DataCopy(g_par[static_cast<int64_t>(r_idx) * 6144 + col], ub_hid, 512);
             Fence<HardEvent::MTE3_MTE2>();
         }
-        for (int32_t r = 0; r < count; ++r) {
-            if (own_rows[r] != 0) {
-                const int64_t tok = row_toks[r];
-                for (int32_t c = aiv; c < 12; c += 48) {
-                    const int64_t col = static_cast<int64_t>(c) * 512;
-                    DataCopy(ub_hid, g_emb[(tok - vocab_start) * 6144 + col], 512);
-                    Fence<HardEvent::MTE2_MTE3>();
-                    DataCopy(g_cout[static_cast<int64_t>(r) * 6144 + col], ub_hid, 512);
-                    Fence<HardEvent::MTE3_MTE2>();
-                }
-            }
-        }
-        const int32_t peers = ranks - 1;
+        const int32_t grp = aiv >> 4;
+        const int32_t sub = aiv & 15;
         bool rem_pushed = false;
-        for (int32_t task = aiv; task < count * peers; task += 48) {
-            const int32_t r = task / peers;
-            if (own_rows[r] != 0) {
-                const int32_t peer = (rank + 1 + (task % peers)) % ranks;
+        if (sub < ranks) {
+            for (int32_t oi = grp; oi < n_own; oi += 3) {
+                const int32_t r = own_list[oi];
                 const int64_t tok = row_toks[r];
                 DataCopy(ub_hid, g_emb[(tok - vocab_start) * 6144], 6144);
                 Fence<HardEvent::MTE2_MTE3>();
-                __gm__ bfloat16_t* rem_emb = reinterpret_cast<__gm__ bfloat16_t*>(
-                    aclshmem_ptr(DspinePayloadPtr(comm_win_gm, ep_emb, 0), peer))
-                    + static_cast<int64_t>(r) * 6144;
-                GlobalTensor<bfloat16_t> g_rem;
-                g_rem.SetGlobalBuffer(rem_emb, 6144);
-                DataCopy(g_rem, ub_hid, 6144);
+                if (sub == 0) {
+                    DataCopy(g_cout[static_cast<int64_t>(r) * 6144], ub_hid, 6144);
+                } else {
+                    const int32_t peer = (rank + sub) & (ranks - 1);
+                    __gm__ bfloat16_t* rem_emb = reinterpret_cast<__gm__ bfloat16_t*>(
+                        aclshmem_ptr(DspinePayloadPtr(comm_win_gm, ep_emb, 0), peer))
+                        + static_cast<int64_t>(r) * 6144;
+                    GlobalTensor<bfloat16_t> g_rem;
+                    g_rem.SetGlobalBuffer(rem_emb, 6144);
+                    DataCopy(g_rem, ub_hid, 6144);
+                    rem_pushed = true;
+                }
                 Fence<HardEvent::MTE3_MTE2>();
-                rem_pushed = true;
             }
         }
         PipeBarrier<PIPE_ALL>();
-        DataSyncBarrier<MemDsbT::DDR>();
         if (rem_pushed) {
-            for (int32_t task = aiv; task < count * peers; task += 48) {
-                const int32_t r = task / peers;
-                if (own_rows[r] != 0) {
-                    const int32_t peer = (rank + 1 + (task % peers)) % ranks;
-                    __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
-                        aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_emb, r), peer));
-                    *rem_sig = static_cast<int32_t>(ep_emb);
-                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
-                }
+            DataSyncBarrier<MemDsbT::DDR>();
+            const int32_t peer = (rank + sub) & (ranks - 1);
+            for (int32_t oi = grp; oi < n_own; oi += 3) {
+                const int32_t r = own_list[oi];
+                __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_emb, r), peer));
+                *rem_sig = static_cast<int32_t>(ep_emb);
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
             }
         }
         pipe.Reset();
@@ -5856,39 +5906,7 @@ __aicore__ inline void RunCommitFused(
     if ASCEND_IS_AIV {
         const int32_t aiv = GetBlockIdx();
         const uint32_t ep_emb = seq + 1U;
-        {
-            TBuf<TPosition::VECCALC> b_emb;
-            pipe.InitBuffer(b_emb, 6144 * sizeof(bfloat16_t));
-            auto ub_emb = b_emb.Get<bfloat16_t>();
-            GlobalTensor<bfloat16_t> g_cout;
-            g_cout.SetGlobalBuffer(
-                reinterpret_cast<__gm__ bfloat16_t*>(comm_out_gm),
-                static_cast<int64_t>(2 * m_buf_cap) * 6144);
-            for (int32_t r = aiv; r < count; r += 48) {
-                if (own_rows[r] == 0) {
-                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_emb, r);
-                    while (true) {
-                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
-                            const_cast<__gm__ int32_t*>(sig)));
-                        if (*sig == static_cast<int32_t>(ep_emb)) {
-                            break;
-                        }
-                    }
-                    __gm__ bfloat16_t* loc_emb = reinterpret_cast<__gm__ bfloat16_t*>(
-                        DspinePayloadPtr(comm_win_gm, ep_emb, 0)) + static_cast<int64_t>(r) * 6144;
-                    GlobalTensor<bfloat16_t> g_loc;
-                    g_loc.SetGlobalBuffer(loc_emb, 6144);
-                    DataCopy(ub_emb, g_loc, 6144);
-                    Fence<HardEvent::MTE2_MTE3>();
-                    DataCopy(g_cout[static_cast<int64_t>(r) * 6144], ub_emb, 6144);
-                    Fence<HardEvent::MTE3_MTE2>();
-                }
-            }
-            PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
-            pipe.Reset();
-        }
-        {
+        if (aiv < count) {
             TBuf<TPosition::VECCALC> b_x, b_g, b_xf, b_sq, b_gf, b_sum;
             pipe.InitBuffer(b_x, 6144 * 2);
             pipe.InitBuffer(b_g, 6144 * 2);
@@ -5910,12 +5928,30 @@ __aicore__ inline void RunCommitFused(
             g_out.SetGlobalBuffer(
                 reinterpret_cast<__gm__ bfloat16_t*>(eh_in_gm),
                 static_cast<int64_t>(m_buf_cap) * 12288);
+            DataCopy(ub_g, g_ew, 6144);
+            Fence<HardEvent::MTE2_V>();
+            Cast(ub_gf, ub_g, RoundMode::CAST_NONE, 6144);
+            PipeBarrier<PIPE_V>();
             for (int32_t r = aiv; r < count; r += 48) {
-                DataCopy(ub_x, g_in[static_cast<int64_t>(r) * 6144], 6144);
-                DataCopy(ub_g, g_ew, 6144);
+                if (own_rows[r] == 0) {
+                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_emb, r);
+                    while (true) {
+                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                            const_cast<__gm__ int32_t*>(sig)));
+                        if (*sig == static_cast<int32_t>(ep_emb)) {
+                            break;
+                        }
+                    }
+                    __gm__ bfloat16_t* loc_emb = reinterpret_cast<__gm__ bfloat16_t*>(
+                        DspinePayloadPtr(comm_win_gm, ep_emb, 0)) + static_cast<int64_t>(r) * 6144;
+                    GlobalTensor<bfloat16_t> g_loc;
+                    g_loc.SetGlobalBuffer(loc_emb, 6144);
+                    DataCopy(ub_x, g_loc, 6144);
+                } else {
+                    DataCopy(ub_x, g_in[static_cast<int64_t>(r) * 6144], 6144);
+                }
                 Fence<HardEvent::MTE2_V>();
                 Cast(ub_xf, ub_x, RoundMode::CAST_NONE, 6144);
-                Cast(ub_gf, ub_g, RoundMode::CAST_NONE, 6144);
                 PipeBarrier<PIPE_V>();
                 RmsNorm6144(ub_x, ub_xf, ub_sq, ub_gf, ub_sum, eps, false);
                 Fence<HardEvent::V_MTE3>();
@@ -5956,7 +5992,7 @@ __aicore__ inline void RunCommitFused(
                     ub_in,
                     DataCopyParams{static_cast<uint16_t>(count), blk_len, 0, dst_str});
             } else if (aiv < ranks) {
-                const int32_t peer = (rank + aiv) % ranks;
+                const int32_t peer = (rank + aiv) & (ranks - 1);
                 GlobalTensor<bfloat16_t> g_rem_slot, g_loc_peer;
                 g_rem_slot.SetGlobalBuffer(
                     reinterpret_cast<__gm__ bfloat16_t*>(
@@ -5993,11 +6029,10 @@ __aicore__ inline void RunCommitFused(
                     DataCopyParams{static_cast<uint16_t>(count), blk_len, 0, dst_str});
             }
             PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
             SyncAll<true>();
             pipe.Reset();
         }
-        {
+        if (aiv < count) {
             TBuf<TPosition::VECCALC> b_x, b_g, b_xf, b_sq, b_gf, b_sum;
             pipe.InitBuffer(b_x, 6144 * 2);
             pipe.InitBuffer(b_g, 6144 * 2);
@@ -6019,12 +6054,14 @@ __aicore__ inline void RunCommitFused(
             g_out.SetGlobalBuffer(
                 reinterpret_cast<__gm__ bfloat16_t*>(eh_in_gm),
                 static_cast<int64_t>(m_buf_cap) * 12288);
+            DataCopy(ub_g, g_hw, 6144);
+            Fence<HardEvent::MTE2_V>();
+            Cast(ub_gf, ub_g, RoundMode::CAST_NONE, 6144);
+            PipeBarrier<PIPE_V>();
             for (int32_t r = aiv; r < count; r += 48) {
                 DataCopy(ub_x, g_in[static_cast<int64_t>(m_buf_cap + r) * 6144], 6144);
-                DataCopy(ub_g, g_hw, 6144);
                 Fence<HardEvent::MTE2_V>();
                 Cast(ub_xf, ub_x, RoundMode::CAST_NONE, 6144);
-                Cast(ub_gf, ub_g, RoundMode::CAST_NONE, 6144);
                 PipeBarrier<PIPE_V>();
                 RmsNorm6144(ub_x, ub_xf, ub_sq, ub_gf, ub_sum, eps, false);
                 Fence<HardEvent::V_MTE3>();
@@ -6033,7 +6070,6 @@ __aicore__ inline void RunCommitFused(
                 Fence<HardEvent::MTE3_V>();
             }
             PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
             pipe.Reset();
         }
     }
@@ -6050,14 +6086,14 @@ __aicore__ inline void RunCommitFused(
         const int64_t seed_pos = main_start + static_cast<int64_t>(seed_idx);
         if (aiv == 0) {
             TBuf<TPosition::VECCALC> b_i64, b_i32;
-            pipe.InitBuffer(b_i64, 32 * 8);
+            pipe.InitBuffer(b_i64, 64 * 8);
             pipe.InitBuffer(b_i32, 32 * 4);
             auto ub_i64 = b_i64.Get<int64_t>();
             auto ub_i32 = b_i32.Get<int32_t>();
             for (int32_t r = 0; r < kv_m_cap; ++r) {
                 ub_i64.SetValue(r, (r < kv_rows) ? (main_start + r) : (9296LL + r));
             }
-            ub_i64.SetValue(16, seed_pos);
+            ub_i64.SetValue(48, seed_pos);
             ub_i32.SetValue(0, kv_rows);
             ub_i32.SetValue(8, static_cast<int32_t>(main_start + kv_rows));
             ub_i32.SetValue(16, 1);
@@ -6080,7 +6116,7 @@ __aicore__ inline void RunCommitFused(
                 g_s_sl.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(seed_slot_gm), 1);
                 g_s_ql.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(seed_qlen_gm), 1);
                 g_s_kvl.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(seed_kvlen_gm), 1);
-                DataCopyPad(g_s_sl, ub_i64[16], DataCopyExtParams{1, sizeof(int64_t), 0, 0, 0});
+                DataCopyPad(g_s_sl, ub_i64[48], DataCopyExtParams{1, sizeof(int64_t), 0, 0, 0});
                 DataCopyPad(g_s_ql, ub_i32[16], DataCopyExtParams{1, sizeof(int32_t), 0, 0, 0});
                 DataCopyPad(g_s_kvl, ub_i32[24], DataCopyExtParams{1, sizeof(int32_t), 0, 0, 0});
             }
@@ -6093,7 +6129,7 @@ __aicore__ inline void RunCommitFused(
                 DcciRange(seed_qlen_gm, sizeof(int32_t));
                 DcciRange(seed_kvlen_gm, sizeof(int32_t));
             }
-        } else if ((aiv >= 24 && aiv < 24 + kv_rows) || (!skip_seed && aiv == 47)) {
+        } else if ((aiv >= 1 && aiv <= kv_rows) || (!skip_seed && aiv == 47)) {
             TBuf<TPosition::VECCALC> b_rope;
             pipe.InitBuffer(b_rope, 128 * 2);
             auto ub_rope = b_rope.Get<bfloat16_t>();
@@ -6106,7 +6142,7 @@ __aicore__ inline void RunCommitFused(
                     reinterpret_cast<__gm__ bfloat16_t*>(kv_sin_gm), kv_m_cap * 64);
                 g_kv_cos.SetGlobalBuffer(
                     reinterpret_cast<__gm__ bfloat16_t*>(kv_cos_gm), kv_m_cap * 64);
-                const int32_t r = aiv - 24;
+                const int32_t r = aiv - 1;
                 const int64_t p = main_start + r;
                 DataCopy(ub_rope[0], g_sin_c[p * 64], 64);
                 DataCopy(ub_rope[64], g_cos_c[p * 64], 64);
@@ -6169,7 +6205,7 @@ __aicore__ inline void RunCommitFused(
                     kDspineShardDim);
             }
         } else if (aiv < ranks) {
-            const int32_t peer = (rank + aiv) % ranks;
+            const int32_t peer = (rank + aiv) & (ranks - 1);
             GlobalTensor<bfloat16_t> g_rem_slot, g_local_peer;
             g_rem_slot.SetGlobalBuffer(
                 reinterpret_cast<__gm__ bfloat16_t*>(

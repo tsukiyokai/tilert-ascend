@@ -112,6 +112,7 @@ __aicore__ inline void TokenOutputs(
         int32_t idx = static_cast<int32_t>(GetBlockIdx()) >> 2;
         int32_t idx_step = 12;
         int64_t column = (GetBlockIdx() & 3) * 1536;
+        uint32_t pre_q_cnt = 0xFFFFFFFFU;
         const uint32_t tid_u = static_cast<uint32_t>(GetBlockIdx());
         auto select_exact48_tok = [&]() __aicore__ {
             const uint32_t ulc = static_cast<uint32_t>(local_cnt);
@@ -120,6 +121,7 @@ __aicore__ inline void TokenOutputs(
                 idx = 0;
                 idx_step = 1;
                 column = static_cast<int64_t>(tid_u) * 128;
+                pre_q_cnt = ulc;
             } else {
                 const uint32_t c2 = ((ulc + 1U) >> 1U) * 352U;
                 const uint32_t c3 = (((ulc + 2U) * 683U) >> 11U) * 480U;
@@ -139,26 +141,32 @@ __aicore__ inline void TokenOutputs(
                     span = 256;
                     idx = static_cast<int32_t>((tid_u * 683U) >> 14U);
                     column = (static_cast<int64_t>(tid_u) - idx * 24) * 256;
+                    pre_q_cnt = ulc >> 1U;
                 } else if (best_g == 3U) {
                     span = 384;
                     idx = static_cast<int32_t>(tid_u >> 4U);
                     column = static_cast<int64_t>(tid_u & 15U) * 384;
+                    pre_q_cnt = (ulc * 683U) >> 11U;
                 } else if (best_g == 4U) {
                     span = 512;
                     idx = static_cast<int32_t>((tid_u * 683U) >> 13U);
                     column = (static_cast<int64_t>(tid_u) - idx * 12) * 512;
+                    pre_q_cnt = ulc >> 2U;
                 } else if (best_g == 6U) {
                     span = 768;
                     idx = static_cast<int32_t>(tid_u >> 3U);
                     column = static_cast<int64_t>(tid_u & 7U) * 768;
+                    pre_q_cnt = (ulc * 683U) >> 12U;
                 } else if (best_g == 8U) {
                     span = 1024;
                     idx = static_cast<int32_t>((tid_u * 683U) >> 12U);
                     column = (static_cast<int64_t>(tid_u) - idx * 6) * 1024;
+                    pre_q_cnt = ulc >> 3U;
                 } else {
                     span = 1536;
                     idx = static_cast<int32_t>(tid_u >> 2U);
                     column = static_cast<int64_t>(tid_u & 3U) * 1536;
+                    pre_q_cnt = (ulc * 683U) >> 13U;
                 }
             }
         };
@@ -323,7 +331,7 @@ __aicore__ inline void TokenOutputs(
         const uint32_t u_cnt = static_cast<uint32_t>(local_cnt);
         const uint32_t u_ng = static_cast<uint32_t>(idx_step);
         const uint32_t u_grp = static_cast<uint32_t>(idx);
-        const uint32_t q_cnt = u_cnt / u_ng;
+        const uint32_t q_cnt = (pre_q_cnt != 0xFFFFFFFFU) ? pre_q_cnt : (u_cnt / u_ng);
         const uint32_t r_cnt = u_cnt - q_cnt * u_ng;
         const int32_t idx_begin = static_cast<int32_t>(u_grp * q_cnt + ((u_grp < r_cnt) ? u_grp : r_cnt));
         const int32_t idx_end = idx_begin + static_cast<int32_t>(q_cnt + ((u_grp < r_cnt) ? 1U : 0U));

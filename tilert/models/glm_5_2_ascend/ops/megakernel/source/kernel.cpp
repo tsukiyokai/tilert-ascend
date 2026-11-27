@@ -431,9 +431,10 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
 {
 #ifdef L78_FUSE_HEAD_NORM
     if ASCEND_IS_AIC {
-        if (shared_sum != 0 && exact_wk_w_gm != 0ULL && exact_norm_x_gm != 0ULL && exact_work_gm != 0ULL) {
+        if (shared_sum != 0) {
             const uint32_t cid = static_cast<uint32_t>(GetBlockIdx());
-            if (cid < 8U) {
+            const bool has_wk = (exact_wk_w_gm != 0ULL && exact_norm_x_gm != 0ULL && exact_work_gm != 0ULL);
+            if (has_wk && cid < 8U) {
                 constexpr int32_t kTile = 16;
                 constexpr int32_t kInner = 128;
                 constexpr int32_t kHidden = 6144;
@@ -478,24 +479,33 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
                 load_ab.repeatTimes = kInner / kTile;
                 load_ab.srcStride = 1;
                 load_ab.ifTranspose = false;
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
+                AscendC::DataCopy(a_l1[0], a_gm[0], copy_a);
+                AscendC::DataCopy(b_l1[0], b_gm[static_cast<int64_t>(cid) * kTile * kHidden], copy_b);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
                 for (int32_t s = 0; s < kSteps; ++s) {
                     const int32_t buf = s & 1;
                     const event_t ev = buf ? EVENT_ID1 : EVENT_ID0;
-                    const int64_t k_off = static_cast<int64_t>(s) * kInner;
-                    const int64_t b_off = static_cast<int64_t>(cid) * kTile * kHidden + k_off;
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
-                    AscendC::DataCopy(a_l1[buf * kStage], a_gm[k_off], copy_a);
-                    AscendC::DataCopy(b_l1[buf * kStage], b_gm[b_off], copy_b);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
+                    if (s + 1 < kSteps) {
+                        const int32_t nbuf = (s + 1) & 1;
+                        const event_t nev = nbuf ? EVENT_ID1 : EVENT_ID0;
+                        if (s + 1 >= 2) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                        }
+                        const int64_t nk_off = static_cast<int64_t>(s + 1) * kInner;
+                        const int64_t nb_off = static_cast<int64_t>(cid) * kTile * kHidden + nk_off;
+                        AscendC::DataCopy(a_l1[nbuf * kStage], a_gm[nk_off], copy_a);
+                        AscendC::DataCopy(b_l1[nbuf * kStage], b_gm[nb_off], copy_b);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                    }
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev);
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev);
                     AscendC::LoadData(a_l0[buf * kStage], a_l1[buf * kStage], load_ab);
                     AscendC::LoadData(b_l0[buf * kStage], b_l1[buf * kStage], load_ab);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    if (s + 2 < kSteps) {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev);
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev);
                     AscendC::MmadParams mad{};
@@ -510,8 +520,6 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
                 }
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
                 AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                 AscendC::FixpipeParamsV220 fix{};
@@ -530,14 +538,15 @@ __aicore__ __attribute__((noinline)) void ReducePhase(TPipe& pipe,
             } else if (cid < 24U && exact_pf_w_gm != 0ULL && exact_pf_bytes >= 65536U) {
                 constexpr uint32_t kChunkBytes = 65536U;
                 const uint32_t total_chunks = exact_pf_bytes >> 16U;
-                const uint32_t pf_cid = cid - 8U;
+                const uint32_t pf_cid = has_wk ? (cid - 8U) : cid;
+                const uint32_t pf_stride = has_wk ? 16U : 24U;
                 if (total_chunks > pf_cid) {
                     pipe.Reset();
                     TBuf<TPosition::A1> pf_buf;
                     pipe.InitBuffer(pf_buf, 4U * kChunkBytes);
                     auto l1 = pf_buf.Get<int8_t>();
                     uint32_t slot = 0U;
-                    for (uint32_t g = pf_cid; g < total_chunks; g += 16U) {
+                    for (uint32_t g = pf_cid; g < total_chunks; g += pf_stride) {
                         if (head_done_gm != nullptr) {
                             dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
                                 const_cast<__gm__ int32_t*>(head_done_gm)));
@@ -804,7 +813,7 @@ __aicore__ inline void RunLayer(
 #ifdef L78_FUSE_HEAD_NORM
     __gm__ volatile int32_t* head_done_gm =
         reinterpret_cast<__gm__ volatile int32_t*>(addresses.body.scratch[routed_int4::kGroupCount]) + 144;
-    if (exact_wk_w_gm != 0ULL) {
+    if (exact_wk_w_gm != 0ULL || exact_pf_w_gm != 0ULL) {
         if ASCEND_IS_AIV {
             if (GetBlockIdx() == 0) {
                 *head_done_gm = 0;
@@ -978,7 +987,7 @@ __aicore__ inline void RunLayer(
                 fused_head_norm ? exact_rows_cap : 0,
                 fused_head_norm ? exact_pf_w_gm : 0ULL,
                 fused_head_norm ? exact_pf_bytes : 0U,
-                (fused_head_norm && exact_wk_w_gm != 0ULL) ? head_done_gm : nullptr);
+                (fused_head_norm && (exact_wk_w_gm != 0ULL || exact_pf_w_gm != 0ULL)) ? head_done_gm : nullptr);
 #else
     ReducePhase(pipe, communication, addresses.body.scratch[routed_int4::kRouteOutput],
                 communication.output, active_rows, blocks,
