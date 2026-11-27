@@ -55,6 +55,9 @@ public:
     {}
 
     __aicore__ inline void Process();
+#ifdef L78_KV_ONLY_COMMIT
+    __aicore__ inline void ProcessKvOnly();
+#endif
     __aicore__ inline void Init(__gm__ uint8_t* a22TokenX, __gm__ uint8_t* weightDq, __gm__ uint8_t* weightUqQr,
                                 __gm__ uint8_t* weightUk, __gm__ uint8_t* weightDkvKr,
                                 __gm__ uint8_t* a22RmsnormGammaCq, __gm__ uint8_t* rmsnormGammaCkv,
@@ -794,6 +797,68 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::Process()
         CrossCoreWaitFlag(FINISH_VEC_CKVKR);
     }
 }
+
+#ifdef L78_KV_ONLY_COMMIT
+template <typename MLAPT>
+__aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::ProcessKvOnly()
+{
+    AivOffset aivOffset;
+    ComputeAivOffset(aivOffset, 0);
+    AicOffset aicOffset;
+    ComputeAicOffset(aicOffset, 0);
+    int64_t bsSize = static_cast<int64_t>(baseParams_->tokenSize);
+    for (int64_t batchOffset = 0; batchOffset < bsSize;
+         batchOffset += static_cast<int64_t>(baseParams_->stepBatchSize)) {
+        int64_t curStepBatchSize = bsSize - batchOffset;
+        if (curStepBatchSize >= static_cast<int64_t>(baseParams_->stepBatchSize)) {
+            curStepBatchSize = static_cast<int64_t>(baseParams_->stepBatchSize);
+        } else {
+            UpdateStepBatchParams(curStepBatchSize);
+            if (batchOffset != 0) {
+                ComputeAivOffset(aivOffset, batchOffset);
+            }
+        }
+        if ASCEND_IS_AIV {
+            int64_t tokenIndex = aivOffset.curBlockTokenOffset + batchOffset;
+            if (batchOffset == 0 && blockIdx_ < curVectorBlockNum_) {
+                DataCopy(rmsnormGammaCkvLocal_, rmsnormGammaCkvGm_, baseParams_->headSizeCkv);
+                if constexpr (std::is_same<mmInputType, int8_t>::value) {
+                    DataCopyExtParams dequantCopyParams{
+                        1, static_cast<uint32_t>((baseParams_->headSizeCkv + baseParams_->dimHeadRope) * sizeof(float)), 0, 0, 0};
+                    DataCopyPadExtParams<float> dequantPadParams{false, 0, 0, 0};
+                    DataCopyPad(dequantScaleWDkvKrLocal_, dequantScaleWDkvkrGm_, dequantCopyParams, dequantPadParams);
+                }
+            }
+            CopyInSinCos(tokenIndex, aivOffset.curVecToken, batchOffset, curStepBatchSize);
+            CrossCoreWaitFlag(FINISH_MM_CKVKR);
+            RmsNormRopeScatterCkvKr(tokenIndex, aivOffset.rmsNormCkvOffset, aivOffset.ropeKrOffset, aivOffset.curVecToken);
+        }
+        if ASCEND_IS_AIC {
+            int64_t tokenXOffset = static_cast<int64_t>(baseParams_->headSizeX) * batchOffset;
+            MatmulSplitN<mmInputType, mmCkvKrOutputType, dequantScaleType, true>(
+                mmCkvKrResGm_[aicOffset.ckvKrResOffset], tokenXGm_[tokenXOffset],
+                weightDkvKrGm_[aicOffset.weightDkvKrOffset], mmCkvKrParam_,
+                UsedBlockParams{0, baseParams_->mm2BlockNum});
+            WaitAllCore<SYNC_MODE_ALL_CUBE, PIPE_FIX>(FINISH_MM_ALL);
+            CrossCoreSetFlag<SYNC_MODE_CUBE_VEC, PIPE_FIX>(FINISH_MM_CKVKR);
+        }
+    }
+    if ASCEND_IS_AIC {
+        AscendC::WaitFlag<HardEvent::MTE1_MTE2>(A_EVENT0);
+        AscendC::WaitFlag<HardEvent::MTE1_MTE2>(A_EVENT1);
+        AscendC::WaitFlag<HardEvent::MTE1_MTE2>(B_EVENT0);
+        AscendC::WaitFlag<HardEvent::MTE1_MTE2>(B_EVENT1);
+        AscendC::WaitFlag<HardEvent::M_MTE1>(L0A_EVENT0);
+        AscendC::WaitFlag<HardEvent::M_MTE1>(L0A_EVENT1);
+        AscendC::WaitFlag<HardEvent::M_MTE1>(L0B_EVENT0);
+        AscendC::WaitFlag<HardEvent::M_MTE1>(L0B_EVENT1);
+        AscendC::WaitFlag<HardEvent::FIX_M>(L0C_EVENT0);
+        AscendC::WaitFlag<HardEvent::FIX_M>(L0C_EVENT1);
+        AscendC::WaitFlag<HardEvent::MTE1_MTE2>(SCALE_EVENT);
+        CrossCoreWaitFlag(FINISH_VEC_CKVKR);
+    }
+}
+#endif
 
 template <typename MLAPT>
 template <bool needQnDynamicQuant>

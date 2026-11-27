@@ -1307,8 +1307,12 @@ __aicore__ inline void RunKvCommit(
         a.main_metadata[2], a.caches[0], a.caches[1], topk_out,
         a.main_metadata[3], a.main_metadata[4], a.main_metadata[5],
         memory + config.indexed.attention_offset, memory + config.indexed.latent};
+#ifdef L78_KV_ONLY_COMMIT
+    whole_layer_attention::PrologKvOnlyPhase(pipe, c_attn, attention);
+#else
     whole_layer_attention::PrologPhase(pipe, c_attn, attention,
         memory + config.indexed.query_norm, memory + config.indexed.query_norm_scale);
+#endif
     RunExactIndexKeysInline(pipe,
         addresses.norm.normalized,
         addresses.attention.main_metadata[3],
@@ -2853,6 +2857,7 @@ def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
             "-DK112516_SFA_V2=1",
             "-DL78_ONEHOP_COMM=1",
             "-DL78_FUSE_HEAD_NORM=1",
+            "-DL78_KV_ONLY_COMMIT=1",
             "-DK11220_DENSE78_COLD=1",
         )
     else:

@@ -230,6 +230,38 @@ __aicore__ inline void PrologPhase(
 #endif
 }
 
+#ifdef L78_KV_ONLY_COMMIT
+__aicore__ K11240_TOP_NOINLINE void PrologKvOnlyPhase(
+    AscendC::TPipe& pipe, const Config& config, const DeviceArgs& args)
+{
+    GM_ADDR eff_scratch = args.scratch;
+    GM_ADDR query = eff_scratch + config.query_offset;
+    GM_ADDR rope = eff_scratch + config.rope_offset;
+    GM_ADDR workspace = eff_scratch + config.work_offset;
+    auto tiling = PrologTiling(config);
+    tiling.queryNormFlag = 0U;
+    tiling.mm1BlockNum = 0U;
+    tiling.mm2SingleCoreN = 32U;
+    tiling.mm2BlockNum = 18U;
+    using PrologType = MlaProlog::MLAPType<int8_t, int8_t, bfloat16_t, float,
+        MlaProlog::CACHE_MODE::PA_BSND, false, false,
+        MlaProlog::EMPTY_TENSOR_MODE::NON_EMPTY,
+        MlaProlog::ACTUAL_SEQ_MODE::DISABLED, false, 2, true>;
+    MlaProlog::MlaPrologVecS1CubS2<PrologType> prolog(&pipe, nullptr, &tiling);
+    prolog.Init(args.token_x, args.weight_dq, args.weight_uq_qr,
+        args.weight_uk, args.weight_dkv_kr, args.gamma_cq, args.gamma_ckv,
+        args.sin, args.cos, args.slots, args.kv_cache, args.rope_cache,
+        args.token_scale, args.scale_dq, args.scale_uq_qr, args.scale_dkv_kr,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        query, rope, nullptr, nullptr, nullptr, workspace);
+    prolog.ProcessKvOnly();
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SyncAll<false>();
+    pipe.Reset();
+}
+#endif
+
 #if defined(K112130_VEC_RESOLVED_TOPK) && defined(K11090_FAST_SFA_VEC)
 __aicore__ __attribute__((noinline)) bool ResolveTopk2048(
     AscendC::TPipe& pipe, GM_ADDR raw_topk_gm, GM_ADDR resolved_topk_gm,

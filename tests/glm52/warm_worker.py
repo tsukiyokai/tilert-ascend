@@ -1108,8 +1108,7 @@ def build_eval_cmd_args(args: argparse.Namespace, out_json: str) -> dict[str, An
         "skip_build": bool(getattr(args, "skip_build", False)),
         "out_json": out_json,
     }
-    if getattr(args, "union_sfa", False):
-        cmd_args["union_sfa"] = True
+    cmd_args["union_sfa"] = bool(getattr(args, "union_sfa", False))
     if getattr(args, "case_dir", ""):
         cmd_args["case_dir"] = args.case_dir
     if getattr(args, "mtp_prefix", ""):

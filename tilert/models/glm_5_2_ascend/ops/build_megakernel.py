@@ -144,7 +144,7 @@ R4_FLAGS = (
 
 def _r4_flags(world_size: int = 16) -> tuple[str, ...]:
     if int(world_size) == 16:
-        drop = {"-DK112612_OVERLAP_SH_P4=1", "-DK112612_NO_FLAG9=1"}
+        drop = {"-DK112612_OVERLAP_SH_P4=1"}
         return (
             *(f for f in R4_FLAGS if f not in drop),
             "-DK112612_SPLIT_P1_OPT=1",

@@ -964,7 +964,7 @@ def test_tp16_chain_only_decoupling_and_defaults(
     assert "-DK112194_PROLOG_CUBE_BAL=1" in flags16
     assert "-DK112130_SPLIT_HEADS_4_4=1" in flags16
     assert "-DK112612_OVERLAP_SH_P4=1" not in flags16
-    assert "-DK112612_NO_FLAG9=1" not in flags16
+    assert "-DK112612_NO_FLAG9=1" in flags16
     topo16 = bm._topology_flags()
     assert "-DATTENTION_HEADS=4" in topo16
     assert "-DWORLD_SIZE=16" in topo16
