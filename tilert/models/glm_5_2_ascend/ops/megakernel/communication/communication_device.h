@@ -83,6 +83,15 @@ __aicore__ inline __gm__ int32_t* CommunicationR1Done(
         window + layout.ready + static_cast<uint64_t>(ranks + sender) * kCommunicationCacheLine);
 }
 
+__aicore__ inline __gm__ int32_t* Red1AgReady(
+    __gm__ uint8_t* window, const CommunicationLayout& layout,
+    int32_t ranks, uint32_t epoch, int32_t sender)
+{
+    return reinterpret_cast<__gm__ int32_t*>(
+        window + layout.ready + static_cast<uint64_t>(ranks + sender) * kCommunicationCacheLine)
+        + 16U + (epoch & 3U);
+}
+
 __aicore__ inline void SignalPeerReady(
     __gm__ uint8_t* window, const CommunicationLayout& layout,
     int32_t ranks, uint32_t epoch, int32_t rank, int32_t peer)
