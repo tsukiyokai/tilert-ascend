@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
@@ -877,14 +878,27 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    so_path, _ = build_microbench_tp16_lib(
-        out_dir=args.build_dir, force=args.force_build, enable_kernel_prof=False
-    )
-    prof_so = None
     if args.mode == "single-die" and args.collect_prof:
-        prof_so, _ = build_microbench_tp16_lib(
-            out_dir=args.build_dir, force=args.force_build, enable_kernel_prof=True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(
+                build_microbench_tp16_lib,
+                out_dir=args.build_dir,
+                force=args.force_build,
+                enable_kernel_prof=False,
+            )
+            f1 = pool.submit(
+                build_microbench_tp16_lib,
+                out_dir=args.build_dir,
+                force=args.force_build,
+                enable_kernel_prof=True,
+            )
+            so_path, _ = f0.result()
+            prof_so, _ = f1.result()
+    else:
+        so_path, _ = build_microbench_tp16_lib(
+            out_dir=args.build_dir, force=args.force_build, enable_kernel_prof=False
         )
+        prof_so = None
     if args.mode == "single-die":
         results = _run_single_die(args, so_path, prof_so)
     else:

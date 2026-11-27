@@ -576,33 +576,39 @@ def _run_worker(args: argparse.Namespace) -> int:
                 rank_payload["reload_tier"] = "reboot"
             else:
                 if not req_skip_build:
+                    build_err = [None]
                     if rank == 0:
-                        import tilert.models.glm_5_2_ascend.ops.build_megakernel as bm_mod
+                        try:
+                            import tilert.models.glm_5_2_ascend.ops.build_megakernel as bm_mod
 
-                        bm_mod = importlib.reload(bm_mod)
-                        dops_mod = importlib.reload(dops_mod)
-                        cal_mod = importlib.reload(cal_mod)
-                        with ThreadPoolExecutor(max_workers=3) as pool:
-                            f_chain = pool.submit(
-                                bm_mod.build_chain,
-                                out_dir=build_dir,
-                                union_sfa=req_union,
-                                enable_kernel_prof=enable_kernel_prof,
-                                world_size=world_size,
-                            )
-                            f_ops = pool.submit(
-                                dops_mod.build_dspine_ops, ops_dir, world_size=world_size
-                            )
-                            f_l78 = pool.submit(
-                                cal_mod.build_draft_l78_k110419,
-                                out_dir=l78_dir,
-                                k_sfa=req_k_sfa,
-                                world_size=world_size,
-                            )
-                            f_chain.result()
-                            f_ops.result()
-                            f_l78.result()
-                    torch.distributed.barrier(group=tp_group)
+                            bm_mod = importlib.reload(bm_mod)
+                            dops_mod = importlib.reload(dops_mod)
+                            cal_mod = importlib.reload(cal_mod)
+                            with ThreadPoolExecutor(max_workers=3) as pool:
+                                f_chain = pool.submit(
+                                    bm_mod.build_chain,
+                                    out_dir=build_dir,
+                                    union_sfa=req_union,
+                                    enable_kernel_prof=enable_kernel_prof,
+                                    world_size=world_size,
+                                )
+                                f_ops = pool.submit(
+                                    dops_mod.build_dspine_ops, ops_dir, world_size=world_size
+                                )
+                                f_l78 = pool.submit(
+                                    cal_mod.build_draft_l78_k110419,
+                                    out_dir=l78_dir,
+                                    k_sfa=req_k_sfa,
+                                    world_size=world_size,
+                                )
+                                f_chain.result()
+                                f_ops.result()
+                                f_l78.result()
+                        except Exception as exc:
+                            build_err[0] = f"{type(exc).__name__}: {exc}"
+                    torch.distributed.broadcast_object_list(build_err, src=0, group=tp_group)
+                    if build_err[0] is not None:
+                        raise RuntimeError(f"Rank 0 build failed: {build_err[0]}")
                 hot_keys = (
                     "chain_sha",
                     "dspine_ops_sha",
