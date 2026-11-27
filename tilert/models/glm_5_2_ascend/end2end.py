@@ -274,7 +274,7 @@ class Glm52AscendShowHands:
                 lw.mode,
                 pages,
                 table_pages,
-                li if (has_l79 and li in (26, 52)) else li % 2,
+                li if li in (26, 52) else li % 2,
             )
             if pool_key not in self._arena_pool:
                 norm_outputs = [
@@ -366,9 +366,9 @@ class Glm52AscendShowHands:
 
             hs_in = l0_normed if li == 0 else prev_out
             res_in = t_emb_out if li == 0 else prev_res
-            if has_l79 and li == 26:
+            if li == 26:
                 self._l25_res = norm_outputs[1]
-            elif has_l79 and li == 52:
+            elif li == 52:
                 self._l51_res = norm_outputs[1]
             norm = [hs_in, res_in, lw.input_gamma, *norm_outputs]
             main_meta = [

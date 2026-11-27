@@ -58,6 +58,7 @@ def default_worker_cfg(world_size: int = 16) -> dict[str, Any]:
                 [4, 4, 4, 2, 2, 2, 2] + [1] * 13,
             ],
             "min_w_act": 6,
+            "max_w_act": None,
             "t_base_ms": 30.0,
             "c_w_ms": 0.50,
             "narrow_topk": True,
@@ -72,6 +73,7 @@ def default_worker_cfg(world_size: int = 16) -> dict[str, Any]:
             [4, 4, 4, 4, 2, 2, 2, 2, 1, 1],
         ],
         "min_w_act": 10,
+        "max_w_act": None,
         "t_base_ms": 41.5,
         "c_w_ms": 0.68,
         "narrow_topk": True,
@@ -446,7 +448,8 @@ def _run_worker(args: argparse.Namespace) -> int:
     runner.load()
     dev = runner.device
     tree_reload_idx = 0
-    cur_cfg = default_worker_cfg(world_size)
+    base_cfg = default_worker_cfg(world_size)
+    cur_cfg = dict(base_cfg)
     cur_case_dir = str(case_dir)
     cur_mtp_prefix = str(args.mtp_prefix)
 
@@ -531,18 +534,23 @@ def _run_worker(args: argparse.Namespace) -> int:
         req_mtp_prefix = str(req_args.get("mtp_prefix") or cur_mtp_prefix)
         req_skip_build = bool(req_args.get("skip_build", False))
         req_cfg = {
-            "b_scheds": req_args.get("b_scheds", cur_cfg["b_scheds"]),
-            "min_w_act": int(req_args.get("min_w_act", cur_cfg["min_w_act"])),
-            "t_base_ms": float(req_args.get("t_base_ms", cur_cfg["t_base_ms"])),
-            "c_w_ms": float(req_args.get("c_w_ms", cur_cfg["c_w_ms"])),
-            "narrow_topk": bool(req_args.get("narrow_topk", cur_cfg["narrow_topk"])),
+            "b_scheds": req_args.get("b_scheds", base_cfg["b_scheds"]),
+            "min_w_act": int(req_args.get("min_w_act", base_cfg["min_w_act"])),
+            "max_w_act": (
+                None
+                if req_args.get("max_w_act", base_cfg.get("max_w_act")) is None
+                else int(req_args.get("max_w_act", base_cfg.get("max_w_act")))
+            ),
+            "t_base_ms": float(req_args.get("t_base_ms", base_cfg["t_base_ms"])),
+            "c_w_ms": float(req_args.get("c_w_ms", base_cfg["c_w_ms"])),
+            "narrow_topk": bool(req_args.get("narrow_topk", base_cfg["narrow_topk"])),
             "beta_depth": (
                 None
-                if req_args.get("beta_depth", cur_cfg.get("beta_depth")) is None
-                else float(req_args.get("beta_depth", cur_cfg.get("beta_depth")))
+                if req_args.get("beta_depth", base_cfg.get("beta_depth")) is None
+                else float(req_args.get("beta_depth", base_cfg.get("beta_depth")))
             ),
-            "p_stop": float(req_args.get("p_stop", cur_cfg.get("p_stop", 0.0))),
-            "min_stop_step": int(req_args.get("min_stop_step", cur_cfg.get("min_stop_step", 2))),
+            "p_stop": float(req_args.get("p_stop", base_cfg.get("p_stop", 0.0))),
+            "min_stop_step": int(req_args.get("min_stop_step", base_cfg.get("min_stop_step", 2))),
         }
         default_run_dir = Path(os.environ.get("TILERT_RUN_DIR", str(job_dir.parent)))
         req_out = str(req_args.get("out_json", str(default_run_dir / f"warm_epoch_{epoch}.json")))
@@ -602,12 +610,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                     "dspine_py_sha",
                     "ckpt_sha",
                 )
-                cur_hot = (
-                    {k: state[k] for k in hot_keys}
-                    if req_skip_build
-                    else compute_hot_fingerprints(
-                        build_dir, Path(req_ckpt), REPO_ROOT, req_k_sfa
-                    )
+                cur_hot = compute_hot_fingerprints(
+                    build_dir, Path(req_ckpt), REPO_ROOT, req_k_sfa
                 )
                 req_width = int(req_args.get("width") or state["width"])
                 cur_state = {"boot_sha": cur_boot, "width": req_width, **cur_hot}
@@ -740,7 +744,8 @@ def _run_worker(args: argparse.Namespace) -> int:
                     if runner.drafter is not None:
                         runner.drafter.close()
                         runner.drafter = None
-                    if cur_hot["dspine_py_sha"] != state["dspine_py_sha"]:
+                    dspine_py_changed = cur_hot["dspine_py_sha"] != state["dspine_py_sha"]
+                    if dspine_py_changed:
                         cal_mod = importlib.reload(cal_mod)
                         tp_mod = importlib.reload(tp_mod)
                         state["dspine_py_sha"] = cur_hot["dspine_py_sha"]
@@ -751,7 +756,9 @@ def _run_worker(args: argparse.Namespace) -> int:
                         if runner.arena.draft is not None:
                             runner.arena.draft.cal_wt.ops = runner.ops_cdll
                         state["dspine_ops_sha"] = cur_hot["dspine_ops_sha"]
-                    if cur_hot["ckpt_sha"] != state["ckpt_sha"]:
+                    if cur_hot["ckpt_sha"] != state["ckpt_sha"] or dspine_py_changed:
+                        from tilert.models.glm_5_2_ascend.config import VOCAB_SIZE
+
                         cal_wt = cal_mod.TpCalibratedL78Weights.from_file(
                             req_ckpt,
                             rank=rank,
@@ -760,7 +767,19 @@ def _run_worker(args: argparse.Namespace) -> int:
                             world_size=world_size,
                         )
                         if runner.arena.draft is not None:
-                            runner.arena.draft.cal_wt = cal_wt
+                            draft_w = runner.arena.draft
+                            head_q8_nz, head_scale = cal_wt.quantize_head_q8_nz(
+                                draft_w.head_w_shard,
+                                valid_vocab=VOCAB_SIZE // world_size,
+                                inv_temp=runner.cfg.inv_temp,
+                            )
+                            routed_folded = tuple(
+                                cal_wt.fold_routed_weights(list(draft_w.routed))
+                            )
+                            draft_w.cal_wt = cal_wt
+                            draft_w.head_q8_nz = head_q8_nz
+                            draft_w.head_scale = head_scale
+                            draft_w.routed_folded = routed_folded
                         state["ckpt_sha"] = cur_hot["ckpt_sha"]
                         state["ckpt"] = req_ckpt
                     runner.k_sfa = req_k_sfa
@@ -784,6 +803,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                         beta_depth=cur_cfg.get("beta_depth"),
                         k_sfa=req_k_sfa,
                         min_w_act=cur_cfg["min_w_act"],
+                        max_w_act=cur_cfg.get("max_w_act"),
                         t_base_ms=cur_cfg["t_base_ms"],
                         c_w_ms=cur_cfg["c_w_ms"],
                         narrow_topk=cur_cfg["narrow_topk"],
@@ -1082,6 +1102,8 @@ def build_eval_cmd_args(args: argparse.Namespace, out_json: str) -> dict[str, An
         "skip_build": bool(getattr(args, "skip_build", False)),
         "out_json": out_json,
     }
+    if getattr(args, "union_sfa", False):
+        cmd_args["union_sfa"] = True
     if getattr(args, "case_dir", ""):
         cmd_args["case_dir"] = args.case_dir
     if getattr(args, "mtp_prefix", ""):
@@ -1090,6 +1112,8 @@ def build_eval_cmd_args(args: argparse.Namespace, out_json: str) -> dict[str, An
         cmd_args["b_scheds"] = json.loads(args.b_scheds)
     if getattr(args, "min_w_act", None) is not None:
         cmd_args["min_w_act"] = int(args.min_w_act)
+    if getattr(args, "max_w_act", None) is not None:
+        cmd_args["max_w_act"] = int(args.max_w_act)
     if getattr(args, "t_base_ms", None) is not None:
         cmd_args["t_base_ms"] = float(args.t_base_ms)
     if getattr(args, "c_w_ms", None) is not None:
@@ -1208,6 +1232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--b-scheds", default=None)
     parser.add_argument("--min-w-act", type=int, default=None)
+    parser.add_argument("--max-w-act", type=int, default=None)
     parser.add_argument("--t-base-ms", type=float, default=None)
     parser.add_argument("--c-w-ms", type=float, default=None)
     parser.add_argument("--narrow-topk", dest="narrow_topk", action="store_true", default=None)

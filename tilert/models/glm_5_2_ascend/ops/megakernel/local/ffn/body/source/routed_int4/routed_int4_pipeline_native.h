@@ -239,8 +239,15 @@ struct Stages {
                         self_sh.SetGlobalBuffer(shmem_dst_base + dst_off, span);
                         DataCopy(self_sh, out_bf16, span);
                         const uint32_t even_peers = static_cast<uint32_t>((comm_ranks >> 1) - 1);
+                        uint32_t cur = tid & even_peers;
+                        if (cur == even_peers) {
+                            cur = 0U;
+                        }
                         for (uint32_t p = 0U; p < even_peers; ++p) {
-                            const int32_t peer = (comm_rank + static_cast<int32_t>((((tid + p) % even_peers) + 1U) << 1U)) & (comm_ranks - 1);
+                            const int32_t peer = (comm_rank + static_cast<int32_t>((cur + 1U) << 1U)) & (comm_ranks - 1);
+                            if (++cur == even_peers) {
+                                cur = 0U;
+                            }
                             GlobalTensor<bfloat16_t> peer_dst;
                             peer_dst.SetGlobalBuffer(
                                 reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(shmem_dst_base + dst_off, peer)), span);
@@ -255,8 +262,15 @@ struct Stages {
                             DataCopy(destination[dst_off], out_bf16, span);
                         }
                         const uint32_t all_peers = static_cast<uint32_t>(comm_ranks - 1);
+                        uint32_t cur = tid & all_peers;
+                        if (cur == all_peers) {
+                            cur = 0U;
+                        }
                         for (uint32_t p = 0U; p < all_peers; ++p) {
-                            const int32_t peer = (comm_rank + static_cast<int32_t>(((tid + p) % all_peers) + 1U)) & (comm_ranks - 1);
+                            const int32_t peer = (comm_rank + static_cast<int32_t>(cur + 1U)) & (comm_ranks - 1);
+                            if (++cur == all_peers) {
+                                cur = 0U;
+                            }
                             GlobalTensor<bfloat16_t> peer_dst;
                             peer_dst.SetGlobalBuffer(
                                 reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(shmem_dst_base + dst_off, peer)), span);
@@ -271,8 +285,15 @@ struct Stages {
                         self_sh.SetGlobalBuffer(shmem_dst_base + dst_off, span);
                         DataCopy(self_sh, out_bf16, span);
                         const uint32_t even_peers = static_cast<uint32_t>((comm_ranks >> 1) - 1);
+                        uint32_t cur = tid & even_peers;
+                        if (cur == even_peers) {
+                            cur = 0U;
+                        }
                         for (uint32_t p = 0U; p < even_peers; ++p) {
-                            const int32_t peer = (comm_rank + static_cast<int32_t>((((tid + p) % even_peers) + 1U) << 1U)) & (comm_ranks - 1);
+                            const int32_t peer = (comm_rank + static_cast<int32_t>((cur + 1U) << 1U)) & (comm_ranks - 1);
+                            if (++cur == even_peers) {
+                                cur = 0U;
+                            }
                             GlobalTensor<bfloat16_t> peer_dst;
                             peer_dst.SetGlobalBuffer(
                                 reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(shmem_dst_base + dst_off, peer)), span);
@@ -282,8 +303,15 @@ struct Stages {
                         DataCopy(destination[dst_off], out_bf16, span);
                         if (shmem_dst_base != nullptr) {
                             const uint32_t all_peers = static_cast<uint32_t>(comm_ranks - 1);
+                            uint32_t cur = tid & all_peers;
+                            if (cur == all_peers) {
+                                cur = 0U;
+                            }
                             for (uint32_t p = 0U; p < all_peers; ++p) {
-                                const int32_t peer = (comm_rank + static_cast<int32_t>(((tid + p) % all_peers) + 1U)) & (comm_ranks - 1);
+                                const int32_t peer = (comm_rank + static_cast<int32_t>(cur + 1U)) & (comm_ranks - 1);
+                                if (++cur == all_peers) {
+                                    cur = 0U;
+                                }
                                 GlobalTensor<bfloat16_t> peer_dst;
                                 peer_dst.SetGlobalBuffer(
                                     reinterpret_cast<__gm__ bfloat16_t*>(aclshmem_ptr(shmem_dst_base + dst_off, peer)), span);

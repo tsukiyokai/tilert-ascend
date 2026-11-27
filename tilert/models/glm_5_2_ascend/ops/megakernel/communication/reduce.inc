@@ -14,9 +14,6 @@ __aicore__ inline void ReduceCommunicationPayloadTiled(
         : (rows <= 2 * max_rows ? ((rows + 1) >> 1) : max_rows);
     const int64_t batches = (rows + batch_rows - 1) / batch_rows;
     const int64_t total_tasks = batches * kOutTiles;
-    if (vector_index >= total_tasks) {
-        return;
-    }
     const int32_t signal = static_cast<int32_t>(epoch);
     const TreePlan plan = GetTreePlan(ranks);
     const uint32_t p_mask = quad4 ? 3U : 1U;
@@ -49,6 +46,9 @@ __aicore__ inline void ReduceCommunicationPayloadTiled(
 #endif
 #endif
     const int64_t rank_stride = layout.rank_bytes / sizeof(bfloat16_t);
+    if (vector_index >= total_tasks) {
+        return;
+    }
 #ifdef K112808_PULL_RED1
     __gm__ bfloat16_t* pull_planes[16];
     int32_t leaf_ranks[16];

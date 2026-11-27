@@ -1448,19 +1448,6 @@ class CalibratedL78V3Runner:
             )
         torch.npu.synchronize(dev)
 
-    def _q8_logits_rollout(self, x):
-        import torch
-        import torch_npu
-
-        act_q, act_s = torch_npu.npu_dynamic_quant(x, dst_type=torch.int8)
-        return torch_npu.npu_quant_matmul(
-            act_q,
-            self.cal_head_w_q8_nz,
-            self.cal_head_s8,
-            pertoken_scale=act_s,
-            output_dtype=torch.bfloat16,
-        )
-
     def _exact_index_keys(self, entry):
         import torch
 

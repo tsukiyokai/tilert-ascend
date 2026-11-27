@@ -787,7 +787,7 @@ def _run_single_die(args, so_path: Path, prof_so_path: Path | None) -> dict:
 def _run_multi_die(args, so_path: Path) -> dict:
     rank = int(os.environ.get("RANK", "0"))
     ranks = int(os.environ.get("WORLD_SIZE", str(args.ranks)))
-    endpoint = f"127.0.0.1:{args.shmem_port}"
+    endpoint = f"tcp://127.0.0.1:{args.shmem_port}"
     dev = torch.device(f"npu:{rank}")
     torch.npu.set_device(dev)
     torch.npu.config.allow_internal_format = True

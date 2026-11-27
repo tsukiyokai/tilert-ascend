@@ -530,7 +530,9 @@ __aicore__ inline void SfaPhase(AscendC::TPipe& pipe, const Config& config,
 #ifdef K112176_PHASE_DSB_OPT
     if ASCEND_IS_AIV {
         AscendC::PipeBarrier<PIPE_ALL>();
+#ifndef K112702_NO_DDR_INTRADIE
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+#endif
     } else {
         AscendC::PipeBarrier<PIPE_ALL>();
     }

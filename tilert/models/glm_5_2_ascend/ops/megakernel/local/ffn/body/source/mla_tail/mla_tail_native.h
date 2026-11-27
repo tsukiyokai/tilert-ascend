@@ -342,7 +342,7 @@ __aicore__ inline void DirectProjectValues24Aic(
     uint32_t strip_off = 0U;
     uint32_t n1 = 0U;
     if constexpr (kHeads == 4) {
-        head = cid / 6U;
+        head = (cid * 683U) >> 12U;
         sub = cid - head * 6U;
         strip_off = (sub < 4U) ? (sub * 3U) : (12U + (sub - 4U) * 2U);
         n1 = (sub < 4U) ? 3U : 2U;
