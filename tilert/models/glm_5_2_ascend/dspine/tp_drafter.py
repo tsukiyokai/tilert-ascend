@@ -257,6 +257,14 @@ def _load_ops_cdll(so_path: Path, rank: int) -> ctypes.CDLL:
     ]
     lib.tilert_dspine_target_argmax_launch.restype = ctypes.c_int
 
+    lib.tilert_dspine_target_head_resolve_launch.argtypes = [
+        ctypes.c_void_p,
+        *([ctypes.c_uint64] * 11),
+        *([ctypes.c_int32] * 5),
+        ctypes.c_float,
+    ]
+    lib.tilert_dspine_target_head_resolve_launch.restype = ctypes.c_int
+
     lib.tilert_dspine_commit_gather_launch.argtypes = [
         ctypes.c_void_p,
         *([ctypes.c_uint64] * 5),

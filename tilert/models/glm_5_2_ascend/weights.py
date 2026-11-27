@@ -1237,6 +1237,33 @@ def _reserve_model_nd_slots(
         builder.reserve("l78.shared_head_norm_w", (HIDDEN,), torch.bfloat16)
 
 
+def _pack_lm_head_nz(lm_head_w):
+    import torch
+
+    n_valid, k_dim = int(lm_head_w.shape[0]), int(lm_head_w.shape[1])
+    n_pad = ((n_valid + 31) // 32) * 32
+    if n_pad > n_valid:
+        w_pad = torch.zeros((n_pad, k_dim), dtype=torch.bfloat16)
+        w_pad[:n_valid].copy_(lm_head_w)
+    else:
+        w_pad = lm_head_w.to(torch.bfloat16).contiguous()
+    total_n32 = n_pad // 32
+    k_steps = k_dim // 256
+    q, r = divmod(total_n32, 24)
+    chunks = []
+    for cid in range(24):
+        n32_start = cid * q + min(cid, r)
+        my_n32 = q + (1 if cid < r else 0)
+        w_c = w_pad[n32_start * 32 : (n32_start + my_n32) * 32, :]
+        chunks.append(
+            w_c.view(my_n32, 2, 16, k_steps, 16, 16)
+            .permute(3, 0, 4, 1, 2, 5)
+            .contiguous()
+            .reshape(-1)
+        )
+    return torch.cat(chunks, dim=0)
+
+
 def build_model_arena(
     cfg: RuntimeConfig,
     libraries: Libraries | None = None,
@@ -1332,6 +1359,13 @@ def build_model_arena(
     nd_views["embed_w"].copy_(top_tensors["model.embed_tokens.weight"])
     nd_views["norm_w"].copy_(top_tensors["model.norm.weight"])
     nd_views["lm_head_w"].copy_(top_tensors["lm_head.weight"])
+    lm_head_w_nz = (
+        _pack_lm_head_nz(top_tensors["lm_head.weight"]).to(device=device).contiguous()
+        if world_size == 16
+        else None
+    )
+    if lm_head_w_nz is not None:
+        nz_holders.append(lm_head_w_nz)
     del top_tensors
 
     acl = ctypes.CDLL("libascendcl.so") if device.type == "npu" else None
@@ -1688,6 +1722,7 @@ def build_model_arena(
         embed_w=nd_views["embed_w"],
         norm_w=nd_views["norm_w"],
         lm_head_w=nd_views["lm_head_w"],
+        lm_head_w_nz=lm_head_w_nz,
         cos_cache=nd_views["cos_cache"],
         sin_cache=nd_views["sin_cache"],
         layers=tuple(layers_out),

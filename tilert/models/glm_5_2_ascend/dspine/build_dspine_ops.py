@@ -5371,6 +5371,503 @@ __aicore__ inline void RunTargetArgmax(
     }
 }
 
+__aicore__ inline void RunTargetHeadResolve(
+    TPipe& pipe,
+    uint64_t q_len_gm,
+    uint64_t x1_gm,
+    uint64_t x2_gm,
+    uint64_t gamma_gm,
+    uint64_t w_nz_gm,
+    uint64_t hidden_out_gm,
+    uint64_t logits_ws_gm,
+    uint64_t work_gm,
+    uint64_t out_tokens_gm,
+    uint64_t comm_win_gm,
+    int32_t width,
+    int32_t valid_vocab,
+    int32_t vocab_start,
+    int32_t rank,
+    int32_t ranks,
+    float eps)
+{
+    if (q_len_gm == 0ULL || comm_win_gm == 0ULL || width <= 0 || valid_vocab <= 0) {
+        return;
+    }
+    DcciRange(q_len_gm, 64);
+    int32_t eff = *reinterpret_cast<__gm__ const int32_t*>(q_len_gm);
+    if (eff <= 0) {
+        return;
+    }
+    if (eff > width) {
+        eff = width;
+    }
+    constexpr int32_t kHidden = 6144;
+    constexpr int32_t kInner = 256;
+    constexpr int32_t kSteps = kHidden / kInner;
+    constexpr int32_t k16 = kInner / 16;
+    constexpr int32_t kNSub = 32;
+    constexpr int32_t kN1 = kNSub / 16;
+    constexpr int32_t kBChunk = kNSub * kInner;
+    constexpr int32_t kBatch = 4;
+    const int32_t total_n32 = (valid_vocab + 31) / 32;
+    const int32_t n_pad = total_n32 * 32;
+    const int32_t q_n = total_n32 / 24;
+    const int32_t r_n = total_n32 % 24;
+
+    if ASCEND_IS_AIV {
+        const int32_t aiv = GetBlockIdx();
+        if (aiv < eff) {
+            TBuf<TPosition::VECCALC> b_x1, b_x2, b_g, b_xf, b_sq, b_gf, b_sum;
+            pipe.InitBuffer(b_x1, kHidden * 2);
+            pipe.InitBuffer(b_x2, kHidden * 2);
+            pipe.InitBuffer(b_g, kHidden * 2);
+            pipe.InitBuffer(b_xf, kHidden * 4);
+            pipe.InitBuffer(b_sq, kHidden * 4);
+            pipe.InitBuffer(b_gf, kHidden * 4);
+            pipe.InitBuffer(b_sum, 64 * 4);
+
+            auto ub_x1 = b_x1.Get<bfloat16_t>();
+            auto ub_x2 = b_x2.Get<bfloat16_t>();
+            auto ub_g = b_g.Get<bfloat16_t>();
+            auto ub_xf = b_xf.Get<float>();
+            auto ub_sq = b_sq.Get<float>();
+            auto ub_gf = b_gf.Get<float>();
+            auto ub_sum = b_sum.Get<float>();
+
+            GlobalTensor<bfloat16_t> g_x1, g_x2, g_g, g_out;
+            g_x1.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x1_gm));
+            g_x2.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x2_gm));
+            g_g.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gamma_gm), kHidden);
+            g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(hidden_out_gm));
+
+            DataCopy(ub_g, g_g, kHidden);
+            Fence<HardEvent::MTE2_V>();
+            Cast(ub_gf, ub_g, RoundMode::CAST_NONE, kHidden);
+            PipeBarrier<PIPE_V>();
+
+            for (int32_t r = aiv; r < eff; r += 48) {
+                const int64_t row_off = static_cast<int64_t>(r) * kHidden;
+                DataCopy(ub_x1, g_x1[row_off], kHidden);
+                DataCopy(ub_x2, g_x2[row_off], kHidden);
+                Fence<HardEvent::MTE2_V>();
+                Cast(ub_xf, ub_x1, RoundMode::CAST_NONE, kHidden);
+                Cast(ub_sq, ub_x2, RoundMode::CAST_NONE, kHidden);
+                PipeBarrier<PIPE_V>();
+                Add(ub_xf, ub_xf, ub_sq, kHidden);
+                PipeBarrier<PIPE_V>();
+                Cast(ub_x1, ub_xf, RoundMode::CAST_RINT, kHidden);
+                PipeBarrier<PIPE_V>();
+                Cast(ub_xf, ub_x1, RoundMode::CAST_NONE, kHidden);
+                PipeBarrier<PIPE_V>();
+                RmsNorm6144(ub_x1, ub_xf, ub_sq, ub_gf, ub_sum, eps, true);
+                Fence<HardEvent::V_MTE3>();
+                DataCopy(g_out[row_off], ub_x1, kHidden);
+                Fence<HardEvent::MTE3_MTE2>();
+                Fence<HardEvent::MTE3_V>();
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+    if ASCEND_IS_AIC {
+        const int32_t cid = GetBlockIdx();
+        const int32_t my_n32 = q_n + (cid < r_n ? 1 : 0);
+        if (cid < 24 && my_n32 > 0) {
+            const int32_t n32_start = cid * q_n + (cid < r_n ? cid : r_n);
+            const int64_t b_base = static_cast<int64_t>(n32_start) * kSteps * kBChunk;
+            const int64_t my_elems = static_cast<int64_t>(my_n32) * kSteps * kBChunk;
+            constexpr int32_t kPfElems = 131072;
+            TBuf<TPosition::A1> pf_buf;
+            pipe.InitBuffer(pf_buf, kPfElems * sizeof(bfloat16_t));
+            auto pf_l1 = pf_buf.Get<bfloat16_t>();
+            GlobalTensor<bfloat16_t> b_pf;
+            b_pf.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(w_nz_gm) + b_base, my_elems);
+            const int32_t pf0 =
+                (my_elems < kPfElems) ? static_cast<int32_t>(my_elems) : kPfElems;
+            DataCopy(pf_l1, b_pf[0], pf0);
+            PipeBarrier<PIPE_MTE2>();
+            if (my_elems >= static_cast<int64_t>(2 * kPfElems)) {
+                DataCopy(pf_l1, b_pf[kPfElems], kPfElems);
+                PipeBarrier<PIPE_MTE2>();
+            }
+        }
+    }
+    SyncAll<false>();
+    pipe.Reset();
+
+    if ASCEND_IS_AIC {
+        const int32_t cid = GetBlockIdx();
+        const int32_t my_n32 = q_n + (cid < r_n ? 1 : 0);
+        if (cid < 24 && my_n32 > 0) {
+            const int32_t n32_start = cid * q_n + (cid < r_n ? cid : r_n);
+            const int64_t b_base = static_cast<int64_t>(n32_start) * kSteps * kBChunk;
+            const int64_t my_elems = static_cast<int64_t>(my_n32) * kSteps * kBChunk;
+            const int32_t n_batches = (my_n32 + kBatch - 1) / kBatch;
+            const int32_t total_b_tiles = kSteps * n_batches;
+
+            TBuf<TPosition::A1> a_stage;
+            TBuf<TPosition::B1> b_stage;
+            TBuf<TPosition::A2> a_op;
+            TBuf<TPosition::B2> b_op;
+            TBuf<TPosition::CO1> c_acc;
+            pipe.InitBuffer(a_stage, 16 * kHidden * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_stage, 2 * kBatch * kBChunk * sizeof(bfloat16_t));
+            pipe.InitBuffer(a_op, 2 * 16 * kInner * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_op, 2 * kBChunk * sizeof(bfloat16_t));
+            pipe.InitBuffer(c_acc, my_n32 * 16 * kNSub * sizeof(float));
+
+            auto a_l1 = a_stage.Get<bfloat16_t>();
+            auto b_l1 = b_stage.Get<bfloat16_t>();
+            auto a_l0 = a_op.Get<bfloat16_t>();
+            auto b_l0 = b_op.Get<bfloat16_t>();
+            auto c_l0 = c_acc.Get<float>();
+
+            GlobalTensor<bfloat16_t> a_gm, b_gm;
+            GlobalTensor<float> c_gm;
+            a_gm.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(hidden_out_gm),
+                static_cast<int64_t>(eff) * kHidden);
+            b_gm.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(w_nz_gm) + b_base, my_elems);
+            c_gm.SetGlobalBuffer(
+                reinterpret_cast<__gm__ float*>(logits_ws_gm),
+                static_cast<int64_t>(eff) * n_pad);
+
+            LoadData2DParams load_a{};
+            load_a.repeatTimes = k16;
+            load_a.srcStride = 1;
+            load_a.ifTranspose = false;
+
+            LoadData2DParams load_b{};
+            load_b.repeatTimes = kN1 * k16;
+            load_b.srcStride = 1;
+            load_b.ifTranspose = false;
+
+            for (int32_t r0 = 0; r0 < eff; r0 += 16) {
+                const int32_t r_valid = (eff - r0 < 16) ? (eff - r0) : 16;
+                for (int32_t c = 0; c < 6; ++c) {
+                    Nd2NzParams copy_a{};
+                    copy_a.ndNum = 1;
+                    copy_a.nValue = r_valid;
+                    copy_a.dValue = 1024;
+                    copy_a.srcDValue = kHidden;
+                    copy_a.dstNzC0Stride = 16;
+                    copy_a.dstNzNStride = 1;
+                    DataCopy(
+                        a_l1[c * 16384],
+                        a_gm[static_cast<int64_t>(r0) * kHidden + c * 1024],
+                        copy_a);
+                }
+                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+                WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
+
+                SetFlag<HardEvent::M_MTE1>(EVENT_ID3);
+                SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
+                SetFlag<HardEvent::M_MTE1>(EVENT_ID5);
+                SetFlag<HardEvent::M_MTE1>(EVENT_ID6);
+
+                const int32_t first_cnt = (my_n32 < kBatch) ? my_n32 : kBatch;
+                DataCopy(b_l1[0], b_gm[0], first_cnt * kBChunk);
+                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+
+                int32_t b_iter = 0;
+                int32_t lb_iter = 0;
+                for (int32_t kc = 0; kc < kSteps; ++kc) {
+                    const int32_t ai = kc & 1;
+                    const event_t a_ev = ai ? EVENT_ID6 : EVENT_ID5;
+                    WaitFlag<HardEvent::M_MTE1>(a_ev);
+                    LoadData(a_l0[ai * 16 * kInner], a_l1[kc * 16 * kInner], load_a);
+                    SetFlag<HardEvent::MTE1_M>(a_ev);
+
+                    for (int32_t nb_idx = 0; nb_idx < n_batches; ++nb_idx) {
+                        const int32_t nt0 = nb_idx * kBatch;
+                        const int32_t cnt =
+                            (my_n32 - nt0 < kBatch) ? (my_n32 - nt0) : kBatch;
+                        const int32_t bi = b_iter & 1;
+                        const event_t b_ev = bi ? EVENT_ID1 : EVENT_ID0;
+                        if (b_iter + 1 < total_b_tiles) {
+                            const bool same_kc = (nb_idx + 1 < n_batches);
+                            const int32_t nxt_kc = same_kc ? kc : (kc + 1);
+                            const int32_t nxt_nt0 = same_kc ? ((nb_idx + 1) * kBatch) : 0;
+                            const int32_t nxt_cnt =
+                                (my_n32 - nxt_nt0 < kBatch) ? (my_n32 - nxt_nt0) : kBatch;
+                            const int32_t nbi = (b_iter + 1) & 1;
+                            const event_t nb_ev = nbi ? EVENT_ID1 : EVENT_ID0;
+                            if (b_iter + 1 >= 2) {
+                                WaitFlag<HardEvent::MTE1_MTE2>(nb_ev);
+                            }
+                            const int64_t nxt_off =
+                                (static_cast<int64_t>(nxt_kc) * my_n32 + nxt_nt0) * kBChunk;
+                            DataCopy(
+                                b_l1[nbi * kBatch * kBChunk],
+                                b_gm[nxt_off],
+                                nxt_cnt * kBChunk);
+                            SetFlag<HardEvent::MTE2_MTE1>(nb_ev);
+                        }
+                        WaitFlag<HardEvent::MTE2_MTE1>(b_ev);
+
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            const int32_t nt = nt0 + j;
+                            const int32_t lbi = lb_iter & 1;
+                            const event_t lb_ev = lbi ? EVENT_ID4 : EVENT_ID3;
+                            WaitFlag<HardEvent::M_MTE1>(lb_ev);
+                            LoadData(
+                                b_l0[lbi * kBChunk],
+                                b_l1[(bi * kBatch + j) * kBChunk],
+                                load_b);
+                            if (j == cnt - 1 && b_iter + 2 < total_b_tiles) {
+                                SetFlag<HardEvent::MTE1_MTE2>(b_ev);
+                            }
+                            SetFlag<HardEvent::MTE1_M>(lb_ev);
+                            WaitFlag<HardEvent::MTE1_M>(lb_ev);
+                            if (nb_idx == 0 && j == 0) {
+                                WaitFlag<HardEvent::MTE1_M>(a_ev);
+                            }
+                            MmadParams mad{};
+                            mad.m = 16;
+                            mad.n = kNSub;
+                            mad.k = kInner;
+                            mad.cmatrixInitVal = (kc == 0);
+                            mad.cmatrixSource = false;
+                            Mmad(
+                                c_l0[nt * 16 * kNSub],
+                                a_l0[ai * 16 * kInner],
+                                b_l0[lbi * kBChunk],
+                                mad);
+                            if (nb_idx == n_batches - 1 && j == cnt - 1) {
+                                PipeBarrier<PIPE_M>();
+                            }
+                            SetFlag<HardEvent::M_MTE1>(lb_ev);
+                            if (nb_idx == n_batches - 1 && j == cnt - 1) {
+                                SetFlag<HardEvent::M_MTE1>(a_ev);
+                            }
+                            ++lb_iter;
+                        }
+                        ++b_iter;
+                    }
+                }
+                WaitFlag<HardEvent::M_MTE1>(EVENT_ID3);
+                WaitFlag<HardEvent::M_MTE1>(EVENT_ID4);
+                WaitFlag<HardEvent::M_MTE1>(EVENT_ID5);
+                WaitFlag<HardEvent::M_MTE1>(EVENT_ID6);
+
+                SetFlag<HardEvent::M_FIX>(EVENT_ID0);
+                WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
+                for (int32_t nb = 0; nb < my_n32; nb += 8) {
+                    const int32_t n32_cnt = (my_n32 - nb < 8) ? (my_n32 - nb) : 8;
+                    FixpipeParamsV220 fix{};
+                    fix.nSize = n32_cnt * 32;
+                    fix.mSize = r_valid;
+                    fix.srcStride = 16;
+                    fix.dstStride = n_pad;
+                    fix.ndNum = 1;
+                    fix.quantPre = QuantMode_t::NoQuant;
+                    Fixpipe<float, float, CFG_ROW_MAJOR>(
+                        c_gm[static_cast<int64_t>(r0) * n_pad + (n32_start + nb) * 32],
+                        c_l0[nb * 16 * kNSub],
+                        fix);
+                }
+                SetFlag<HardEvent::FIX_M>(EVENT_ID0);
+                WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+    SyncAll<false>();
+    pipe.Reset();
+
+    if ASCEND_IS_AIV {
+        const int32_t aiv = GetBlockIdx();
+        uint32_t epoch = 0U;
+        if (aiv < ranks) {
+            epoch = DspineReadSeq(comm_win_gm) + 1U;
+        }
+        const int32_t aivs_per_row = (48 / eff >= 1) ? (48 / eff) : 1;
+        const int32_t r_idx = aiv / aivs_per_row;
+        const int32_t sub = aiv - r_idx * aivs_per_row;
+        const int32_t chunk =
+            (((valid_vocab + aivs_per_row - 1) / aivs_per_row) + 63) & ~63;
+        const int32_t col_begin = sub * chunk;
+        const int32_t col_end =
+            (col_begin + chunk < valid_vocab) ? (col_begin + chunk) : valid_vocab;
+        const int32_t len = (r_idx < eff && col_end > col_begin) ? (col_end - col_begin) : 0;
+
+        TBuf<TPosition::VECCALC> b_x, b_blk, b_work, b_out, b_all, b_toks, b_flg;
+        pipe.InitBuffer(b_x, 4096 * 4);
+        pipe.InitBuffer(b_blk, 128 * 4);
+        pipe.InitBuffer(b_work, 48 * 16 * 4);
+        pipe.InitBuffer(b_out, 128 * 4);
+        pipe.InitBuffer(b_all, 16 * 128 * 4);
+        pipe.InitBuffer(b_toks, 64 * 8);
+        pipe.InitBuffer(b_flg, 256 * 4);
+
+        auto ub_x = b_x.Get<float>();
+        auto ub_blk = b_blk.Get<float>();
+        auto ub_work = b_work.Get<float>();
+        auto ub_out = b_out.Get<float>();
+        auto ub_all = b_all.Get<float>();
+        auto ub_toks = b_toks.Get<int64_t>();
+        auto ub_flg = b_flg.Get<int32_t>();
+
+        GlobalTensor<float> g_logits, g_work;
+        GlobalTensor<int64_t> g_out_toks;
+        g_logits.SetGlobalBuffer(
+            reinterpret_cast<__gm__ float*>(logits_ws_gm),
+            static_cast<uint64_t>(width) * n_pad);
+        g_work.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(work_gm), 48 * 16);
+        g_out_toks.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(out_tokens_gm), width);
+
+        bool has_best = false;
+        float best_val = 0.0F;
+        int32_t best_idx = 0;
+        for (int32_t off = 0; off < len; off += 4096) {
+            const int32_t tile_len = (len - off < 4096) ? (len - off) : 4096;
+            const int32_t tile_a64 = (tile_len + 63) & ~63;
+            DataCopyPad(
+                ub_x,
+                g_logits[static_cast<int64_t>(r_idx) * n_pad + col_begin + off],
+                DataCopyExtParams{1, static_cast<uint32_t>(tile_len * 4), 0, 0, 0},
+                DataCopyPadExtParams<float>{false, 0, 0, 0});
+            Fence<HardEvent::MTE2_S>();
+            for (int32_t pad_j = tile_len; pad_j < tile_a64; ++pad_j) {
+                ub_x.SetValue(pad_j, -3.4028235e38F);
+            }
+            Fence<HardEvent::S_V>();
+            const int32_t n_rep = tile_a64 / 64;
+            WholeReduceMax<float>(ub_blk, ub_x, 64, n_rep, 1, 1, 8);
+            Fence<HardEvent::V_S>();
+            for (int32_t b = 0; b < n_rep; ++b) {
+                const float b_max = ub_blk.GetValue(2 * b);
+                if (!has_best || b_max > best_val) {
+                    const int32_t j_end =
+                        ((b + 1) * 64 < tile_len) ? ((b + 1) * 64) : tile_len;
+                    for (int32_t j = b * 64; j < j_end; ++j) {
+                        const float v = ub_x.GetValue(j);
+                        const int32_t gi = vocab_start + col_begin + off + j;
+                        if (!has_best || v > best_val || (v == best_val && gi < best_idx)) {
+                            has_best = true;
+                            best_val = v;
+                            best_idx = gi;
+                        }
+                    }
+                }
+            }
+            Fence<HardEvent::S_MTE2>();
+        }
+
+        auto ub_out_i32 = ub_out.ReinterpretCast<int32_t>();
+        ub_out.SetValue(0, best_val);
+        ub_out_i32.SetValue(1, best_idx);
+        ub_out_i32.SetValue(2, has_best ? 1 : 0);
+        Fence<HardEvent::S_MTE3>();
+        DataCopy(g_work[aiv * 16], ub_out, 16);
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+
+        if (aiv < ranks) {
+            DataCopy(ub_work, g_work, 48 * 16);
+            Fence<HardEvent::MTE2_S>();
+            Duplicate(ub_out, 0.0F, 128);
+            PipeBarrier<PIPE_V>();
+            Fence<HardEvent::V_S>();
+            auto ub_work_i32 = ub_work.ReinterpretCast<int32_t>();
+            for (int32_t m = 0; m < eff; ++m) {
+                bool r_has = false;
+                float r_val = 0.0F;
+                int32_t r_idx_best = 0;
+                for (int32_t s = 0; s < aivs_per_row; ++s) {
+                    const int32_t base = (m * aivs_per_row + s) * 16;
+                    if (ub_work_i32.GetValue(base + 2) == 0) {
+                        continue;
+                    }
+                    const float v = ub_work.GetValue(base + 0);
+                    const int32_t gi = ub_work_i32.GetValue(base + 1);
+                    if (!r_has || v > r_val || (v == r_val && gi < r_idx_best)) {
+                        r_has = true;
+                        r_val = v;
+                        r_idx_best = gi;
+                    }
+                }
+                ub_out.SetValue(m, r_val);
+                ub_out_i32.SetValue(64 + m, r_idx_best);
+            }
+            Fence<HardEvent::S_MTE3>();
+            if (aiv >= 1) {
+                const int32_t peer = (rank + aiv) % ranks;
+                GlobalTensor<float> g_rem_slot;
+                g_rem_slot.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ float*>(
+                        aclshmem_ptr(DspinePayloadPtr(comm_win_gm, epoch, rank), peer)),
+                    128);
+                DataCopy(g_rem_slot, ub_out, 128);
+                Fence<HardEvent::MTE3_S>();
+                PipeBarrier<PIPE_ALL>();
+                DataSyncBarrier<MemDsbT::DDR>();
+                __gm__ int32_t* remote_sig = reinterpret_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(DspineFlagPtr(comm_win_gm, epoch, rank), peer));
+                *remote_sig = static_cast<int32_t>(epoch);
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(remote_sig));
+            } else {
+                DspineWriteSeq(comm_win_gm, epoch);
+                const int32_t sig_val = static_cast<int32_t>(epoch);
+                GlobalTensor<int32_t> g_flg;
+                g_flg.SetGlobalBuffer(DspineFlagPtr(comm_win_gm, epoch, 0), ranks * 16);
+                uint32_t pend = ((1U << ranks) - 1U) ^ (1U << rank);
+                while (pend != 0U) {
+                    DataCopy(ub_flg, g_flg, ranks * 16);
+                    Fence<HardEvent::MTE2_S>();
+                    uint32_t rem = pend;
+                    while (rem != 0U) {
+                        const int32_t pe = static_cast<int32_t>(__builtin_ctz(rem));
+                        rem &= (rem - 1U);
+                        if (ub_flg.GetValue(pe * 16) == sig_val) {
+                            GlobalTensor<float> g_pe;
+                            g_pe.SetGlobalBuffer(
+                                reinterpret_cast<__gm__ float*>(
+                                    DspinePayloadPtr(comm_win_gm, epoch, pe)),
+                                128);
+                            DataCopy(ub_all[pe * 128], g_pe, 128);
+                            pend &= ~(1U << pe);
+                        }
+                    }
+                    if (pend != 0U) {
+                        Fence<HardEvent::S_MTE2>();
+                    }
+                }
+                Fence<HardEvent::MTE2_S>();
+                auto ub_all_i32 = ub_all.ReinterpretCast<int32_t>();
+                for (int32_t m = 0; m < eff; ++m) {
+                    float r_val = ub_out.GetValue(m);
+                    int32_t r_idx_best = ub_out_i32.GetValue(64 + m);
+                    for (int32_t pe = 0; pe < ranks; ++pe) {
+                        if (pe == rank) {
+                            continue;
+                        }
+                        const float v = ub_all.GetValue(pe * 128 + m);
+                        const int32_t gi = ub_all_i32.GetValue(pe * 128 + 64 + m);
+                        if (v > r_val || (v == r_val && gi < r_idx_best)) {
+                            r_val = v;
+                            r_idx_best = gi;
+                        }
+                    }
+                    ub_toks.SetValue(m, static_cast<int64_t>(r_idx_best));
+                }
+                for (int32_t m = eff; m < width; ++m) {
+                    ub_toks.SetValue(m, 0LL);
+                }
+                Fence<HardEvent::S_MTE3>();
+                DataCopyPad(
+                    g_out_toks,
+                    ub_toks,
+                    DataCopyExtParams{1, static_cast<uint32_t>(width * 8), 0, 0, 0});
+                Fence<HardEvent::MTE3_S>();
+                DcciRange(out_tokens_gm, width * 8);
+                Publish();
+            }
+        }
+    }
+}
+
 __aicore__ inline void RunCommitGather(
     TPipe& pipe,
     uint64_t ctrl_gm,
@@ -7188,6 +7685,38 @@ extern "C" int tilert_dspine_target_argmax_raw(
     return 0;
 }
 
+extern "C" [[bisheng::core_ratio(1, 2)]] __global__ __mix__(1, 2) __schedmode__(1) __aicore__
+void dspine_target_head_resolve_k(
+    uint64_t sync_base, uint64_t q_len_gm, uint64_t x1_gm, uint64_t x2_gm,
+    uint64_t gamma_gm, uint64_t w_nz_gm, uint64_t hidden_out_gm, uint64_t logits_ws_gm,
+    uint64_t work_gm, uint64_t out_tokens_gm, uint64_t comm_win_gm,
+    int32_t width, int32_t valid_vocab, int32_t vocab_start,
+    int32_t rank, int32_t ranks, float eps)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    AscendC::InitSocState();
+    AscendC::SetSyncBaseAddr(sync_base);
+    AscendC::TPipe pipe;
+    dspine_ops::RunTargetHeadResolve(
+        pipe, q_len_gm, x1_gm, x2_gm, gamma_gm, w_nz_gm, hidden_out_gm, logits_ws_gm,
+        work_gm, out_tokens_gm, comm_win_gm,
+        width, valid_vocab, vocab_start, rank, ranks, eps);
+}
+
+extern "C" int tilert_dspine_target_head_resolve_raw(
+    void* stream, uint64_t sync_base, uint64_t q_len_gm, uint64_t x1_gm, uint64_t x2_gm,
+    uint64_t gamma_gm, uint64_t w_nz_gm, uint64_t hidden_out_gm, uint64_t logits_ws_gm,
+    uint64_t work_gm, uint64_t out_tokens_gm, uint64_t comm_win_gm,
+    int32_t width, int32_t valid_vocab, int32_t vocab_start,
+    int32_t rank, int32_t ranks, float eps)
+{
+    dspine_target_head_resolve_k<<<24, nullptr, stream>>>(
+        sync_base, q_len_gm, x1_gm, x2_gm, gamma_gm, w_nz_gm, hidden_out_gm, logits_ws_gm,
+        work_gm, out_tokens_gm, comm_win_gm,
+        width, valid_vocab, vocab_start, rank, ranks, eps);
+    return 0;
+}
+
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__
 void dspine_commit_gather_k(
     uint64_t ctrl_gm, uint64_t target_toks_gm, uint64_t target_hidden_gm,
@@ -7480,6 +8009,12 @@ int tilert_dspine_target_argmax_raw(
     void* stream, uint64_t sync_base, uint64_t q_len_gm, uint64_t logits_gm,
     uint64_t work_gm, uint64_t out_tokens_gm, uint64_t comm_win_gm, int32_t width,
     int32_t valid_vocab, int32_t vocab_start, int32_t rank, int32_t ranks);
+int tilert_dspine_target_head_resolve_raw(
+    void* stream, uint64_t sync_base, uint64_t q_len_gm, uint64_t x1_gm, uint64_t x2_gm,
+    uint64_t gamma_gm, uint64_t w_nz_gm, uint64_t hidden_out_gm, uint64_t logits_ws_gm,
+    uint64_t work_gm, uint64_t out_tokens_gm, uint64_t comm_win_gm,
+    int32_t width, int32_t valid_vocab, int32_t vocab_start,
+    int32_t rank, int32_t ranks, float eps);
 int tilert_dspine_commit_gather_raw(
     void* stream, uint64_t ctrl_gm, uint64_t target_toks_gm, uint64_t target_hidden_gm,
     uint64_t ttoks_pad_gm, uint64_t par_out_gm, int32_t width, int32_t m_max);
@@ -7836,6 +8371,20 @@ int tilert_dspine_target_argmax_launch(
         c10_npu::getCurrentNPUStream().stream(true),
         ResolveSyncBase(sync_base), q_len_gm, logits_gm, work_gm, out_tokens_gm,
         comm_win_gm, width, valid_vocab, vocab_start, rank, ranks);
+}
+
+int tilert_dspine_target_head_resolve_launch(
+    void*, uint64_t sync_base, uint64_t q_len_gm, uint64_t x1_gm, uint64_t x2_gm,
+    uint64_t gamma_gm, uint64_t w_nz_gm, uint64_t hidden_out_gm, uint64_t logits_ws_gm,
+    uint64_t work_gm, uint64_t out_tokens_gm, uint64_t comm_win_gm,
+    int32_t width, int32_t valid_vocab, int32_t vocab_start,
+    int32_t rank, int32_t ranks, float eps)
+{
+    return tilert_dspine_target_head_resolve_raw(
+        c10_npu::getCurrentNPUStream().stream(true),
+        ResolveSyncBase(sync_base), q_len_gm, x1_gm, x2_gm, gamma_gm, w_nz_gm,
+        hidden_out_gm, logits_ws_gm, work_gm, out_tokens_gm, comm_win_gm,
+        width, valid_vocab, vocab_start, rank, ranks, eps);
 }
 
 int tilert_dspine_commit_gather_launch(

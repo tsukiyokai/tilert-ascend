@@ -539,6 +539,8 @@ class Glm52AscendShowHands:
         self.target_hidden = torch.zeros((w, HIDDEN_SIZE), dtype=torch.bfloat16, device=dev)
         self.target_tokens = alloc_buf((w,), torch.int64)
         self.target_argmax_work = alloc_buf((48, 16), torch.float32)
+        pad_vocab = (((VOCAB_SIZE // self.world_size) + 31) // 32) * 32
+        self.target_logits_ws = alloc_buf((w, pad_vocab), torch.float32)
 
         full_seq_ptrs_cpu = torch.zeros((16,), dtype=torch.int64)
         full_seq_ptrs_cpu[0] = int(self.full_seq_len.data_ptr())
@@ -706,6 +708,30 @@ class Glm52AscendShowHands:
             if st != 0:
                 raise RuntimeError(f"target_prolog failed: {st}")
             self.prepared_chain.launch()
+            if self.arena.lm_head_w_nz is not None:
+                st = self.ops_cdll.tilert_dspine_target_head_resolve_launch(
+                    stream_ptr,
+                    self.drafter.sync_addr,
+                    self.dyn_w.data_ptr(),
+                    self._l77_output.data_ptr(),
+                    self._l77_bridge1.data_ptr(),
+                    self.arena.norm_w.data_ptr(),
+                    self.arena.lm_head_w_nz.data_ptr(),
+                    self.target_hidden.data_ptr(),
+                    self.target_logits_ws.data_ptr(),
+                    self.target_argmax_work.data_ptr(),
+                    self.target_tokens.data_ptr(),
+                    self.drafter.comm_win,
+                    w,
+                    local_vocab,
+                    vocab_start,
+                    self.rank,
+                    self.world_size,
+                    RMS_NORM_EPS,
+                )
+                if st != 0:
+                    raise RuntimeError(f"target_head_resolve failed: {st}")
+                return
             st = self.ops_cdll.tilert_dspine_target_add_rmsnorm_launch(
                 stream_ptr,
                 self.dyn_w.data_ptr(),

@@ -1506,6 +1506,7 @@ class ModelArena:
         embed_w,
         norm_w,
         lm_head_w,
+        lm_head_w_nz=None,
         cos_cache,
         sin_cache,
         layers: tuple[LayerWeights, ...],
@@ -1525,6 +1526,7 @@ class ModelArena:
         self.embed_w = embed_w
         self.norm_w = norm_w
         self.lm_head_w = lm_head_w
+        self.lm_head_w_nz = lm_head_w_nz
         self.cos_cache = cos_cache
         self.sin_cache = sin_cache
         self.layers = tuple(layers)
@@ -1547,6 +1549,7 @@ class ModelArena:
     def close(self) -> None:
         self._chain_step_buffers.clear()
         self.nz_holders = ()
+        self.lm_head_w_nz = None
         self.layers = ()
         self.draft = None
         self._topk_bufs = ()
