@@ -408,7 +408,6 @@ __aicore__ inline void DirectProjectValues24Aic(
     load_a.ifTranspose = false;
     LoadData(l0a, a1, load_a);
     SetFlag<HardEvent::MTE1_M>(EVENT_ID2);
-    WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
 
     LoadData2DParams load_b{};
     load_b.repeatTimes = 8;
@@ -418,14 +417,14 @@ __aicore__ inline void DirectProjectValues24Aic(
 
     SetFlag<HardEvent::M_MTE1>(EVENT_ID3);
     SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
-    for (uint32_t step = 0U; step < 4U; ++step) {
-        const uint32_t bi = step >> 1U;
-        const uint32_t k_sub = (step & 1U) * 128U;
-        const uint32_t lbi = step & 1U;
+    auto issue_v_b = [&](uint32_t s) __aicore__ {
+        const uint32_t bi = s >> 1U;
+        const uint32_t k_sub = (s & 1U) * 128U;
+        const uint32_t lbi = s & 1U;
         const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
-        if (step == 0U) {
+        if (s == 0U) {
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
-        } else if (step == 2U) {
+        } else if (s == 2U) {
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
         }
         WaitFlag<HardEvent::M_MTE1>(lb_evt);
@@ -433,6 +432,17 @@ __aicore__ inline void DirectProjectValues24Aic(
             LoadData(l0b[lbi][ni * 256U], b1[bi][ni * 4096U + k_sub * 16U], load_b);
         }
         SetFlag<HardEvent::MTE1_M>(lb_evt);
+    };
+    issue_v_b(0U);
+    for (uint32_t step = 0U; step < 4U; ++step) {
+        const uint32_t lbi = step & 1U;
+        const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
+        if (step + 1U < 4U) {
+            issue_v_b(step + 1U);
+        }
+        if (step == 0U) {
+            WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
+        }
         WaitFlag<HardEvent::MTE1_M>(lb_evt);
         MmadParams mad{};
         mad.m = 16;
@@ -750,18 +760,20 @@ __aicore__ inline void RunPrefetchedDirectProjectOutput24Aic(
     load_a.ifTranspose = false;
     LoadData(st.l0a, st.a1, load_a);
     SetFlag<HardEvent::MTE1_M>(EVENT_ID2);
-    WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
     LoadData2dTransposeParams trans(0, 8, 16, 1, 0, inc);
     SetFlag<HardEvent::M_MTE1>(EVENT_ID3);
     SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
-    for (uint32_t kc = 0U; kc < kKcSteps; ++kc) {
+    constexpr uint32_t kTotalSteps = kKcSteps * 4U;
+    auto issue_out_b = [&](uint32_t s) __aicore__ {
+        const uint32_t kc = s >> 2U;
+        const uint32_t sub = s & 3U;
 #if defined(K112186_MLA_TAIL_FAST) || defined(K112724_TAIL_OUT_3BUF)
         const uint32_t bi = (kc == 2U) ? 2U : ((kc == 1U) ? 1U : 0U);
         const event_t b_evt = (kc == 2U) ? EVENT_ID5 : ((kc == 1U) ? EVENT_ID1 : EVENT_ID0);
 #else
         const uint32_t bi = kc & 1U;
         const event_t b_evt = bi ? EVENT_ID1 : EVENT_ID0;
-        if (kc >= 1U && kc + 1U < kKcSteps) {
+        if (sub == 0U && kc >= 1U && kc + 1U < kKcSteps) {
             const uint32_t nbi = (kc + 1U) & 1U;
             const event_t nb_evt = nbi ? EVENT_ID1 : EVENT_ID0;
             WaitFlag<HardEvent::MTE1_MTE2>(nb_evt);
@@ -769,47 +781,58 @@ __aicore__ inline void RunPrefetchedDirectProjectOutput24Aic(
             SetFlag<HardEvent::MTE2_MTE1>(nb_evt);
         }
 #endif
-        WaitFlag<HardEvent::MTE2_MTE1>(b_evt);
-        for (uint32_t sub = 0U; sub < 4U; ++sub) {
-            const uint32_t step = kc * 4U + sub;
-            const uint32_t lbi = step & 1U;
-            const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
-            WaitFlag<HardEvent::M_MTE1>(lb_evt);
-            const uint32_t k_sub_off = sub * 4096U;
-            for (uint32_t i = 0U; i < 4U; ++i) {
-                LoadDataWithTranspose(st.l0b[lbi][i * 8192U], st.b1[bi][k_sub_off + i * 1024U], trans);
-            }
-#if defined(K112186_MLA_TAIL_FAST) || defined(K112724_TAIL_OUT_3BUF)
-            if constexpr (kKcSteps > 3U) {
-                if (sub == 3U && kc == 0U) {
-                    SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-                    WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-                    DataCopy(st.b1[0], st.b_gm[3U * 16384U], DataCopyParams{8, 512, static_cast<uint16_t>(kInCols - 512U), 0});
-                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
-                }
-            }
-#else
-            if (sub == 3U && kc + 2U < kKcSteps) {
-                SetFlag<HardEvent::MTE1_MTE2>(b_evt);
-            }
-#endif
-            SetFlag<HardEvent::MTE1_M>(lb_evt);
-            WaitFlag<HardEvent::MTE1_M>(lb_evt);
-            MmadParams mad{};
-            mad.m = 16;
-            mad.n = 256;
-            mad.k = 128;
-            mad.cmatrixSource = false;
-            mad.cmatrixInitVal = (step == 0U);
-            Mmad(st.l0c, st.l0a[step * 2048U], st.l0b[lbi], mad);
-            if (dual_m) {
-                Mmad(st.l0c[4096U], st.l0a[kDualOff + step * 2048U], st.l0b[lbi], mad);
-            }
-            if (step == kKcSteps * 4U - 1U) {
-                PipeBarrier<PIPE_M>();
-            }
-            SetFlag<HardEvent::M_MTE1>(lb_evt);
+        if (sub == 0U) {
+            WaitFlag<HardEvent::MTE2_MTE1>(b_evt);
         }
+        const uint32_t lbi = s & 1U;
+        const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
+        WaitFlag<HardEvent::M_MTE1>(lb_evt);
+        const uint32_t k_sub_off = sub * 4096U;
+        #pragma unroll
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            LoadDataWithTranspose(st.l0b[lbi][i * 8192U], st.b1[bi][k_sub_off + i * 1024U], trans);
+        }
+#if defined(K112186_MLA_TAIL_FAST) || defined(K112724_TAIL_OUT_3BUF)
+        if constexpr (kKcSteps > 3U) {
+            if (sub == 3U && kc == 0U) {
+                SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+                DataCopy(st.b1[0], st.b_gm[3U * 16384U], DataCopyParams{8, 512, static_cast<uint16_t>(kInCols - 512U), 0});
+                SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+            }
+        }
+#else
+        if (sub == 3U && kc + 2U < kKcSteps) {
+            SetFlag<HardEvent::MTE1_MTE2>(b_evt);
+        }
+#endif
+        SetFlag<HardEvent::MTE1_M>(lb_evt);
+    };
+    issue_out_b(0U);
+    for (uint32_t step = 0U; step < kTotalSteps; ++step) {
+        const uint32_t lbi = step & 1U;
+        const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
+        if (step + 1U < kTotalSteps) {
+            issue_out_b(step + 1U);
+        }
+        if (step == 0U) {
+            WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
+        }
+        WaitFlag<HardEvent::MTE1_M>(lb_evt);
+        MmadParams mad{};
+        mad.m = 16;
+        mad.n = 256;
+        mad.k = 128;
+        mad.cmatrixSource = false;
+        mad.cmatrixInitVal = (step == 0U);
+        Mmad(st.l0c, st.l0a[step * 2048U], st.l0b[lbi], mad);
+        if (dual_m) {
+            Mmad(st.l0c[4096U], st.l0a[kDualOff + step * 2048U], st.l0b[lbi], mad);
+        }
+        if (step == kTotalSteps - 1U) {
+            PipeBarrier<PIPE_M>();
+        }
+        SetFlag<HardEvent::M_MTE1>(lb_evt);
     }
     WaitFlag<HardEvent::M_MTE1>(EVENT_ID3);
     WaitFlag<HardEvent::M_MTE1>(EVENT_ID4);
@@ -903,15 +926,17 @@ __aicore__ inline void DirectProjectOutput24Aic(
     load_a.ifTranspose = false;
     LoadData(l0a, a1, load_a);
     SetFlag<HardEvent::MTE1_M>(EVENT_ID2);
-    WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
 
     LoadData2dTransposeParams trans(0, 8, 16, 1, 0, inc);
     SetFlag<HardEvent::M_MTE1>(EVENT_ID3);
     SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
-    for (uint32_t kc = 0U; kc < kKcSteps; ++kc) {
+    constexpr uint32_t kTotalSteps = kKcSteps * 4U;
+    auto issue_dir_b = [&](uint32_t s) __aicore__ {
+        const uint32_t kc = s >> 2U;
+        const uint32_t sub = s & 3U;
         const uint32_t bi = kc & 1U;
         const event_t b_evt = bi ? EVENT_ID1 : EVENT_ID0;
-        if (kc + 1U < kKcSteps) {
+        if (sub == 0U && kc + 1U < kKcSteps) {
             const uint32_t nbi = (kc + 1U) & 1U;
             const event_t nb_evt = nbi ? EVENT_ID1 : EVENT_ID0;
             if (kc + 1U >= 2U) {
@@ -920,37 +945,47 @@ __aicore__ inline void DirectProjectOutput24Aic(
             DataCopy(b1[nbi], b_gm[(kc + 1U) * 16384U], DataCopyParams{8, 512, static_cast<uint16_t>(kInCols - 512U), 0});
             SetFlag<HardEvent::MTE2_MTE1>(nb_evt);
         }
-        WaitFlag<HardEvent::MTE2_MTE1>(b_evt);
-        for (uint32_t sub = 0U; sub < 4U; ++sub) {
-            const uint32_t step = kc * 4U + sub;
-            const uint32_t lbi = step & 1U;
-            const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
-            WaitFlag<HardEvent::M_MTE1>(lb_evt);
-            const uint32_t k_sub_off = sub * 4096U;
-            #pragma unroll
-            for (uint32_t i = 0U; i < 4U; ++i) {
-                LoadDataWithTranspose(l0b[lbi][i * 8192U], b1[bi][k_sub_off + i * 1024U], trans);
-            }
-            if (sub == 3U && kc + 2U < kKcSteps) {
-                SetFlag<HardEvent::MTE1_MTE2>(b_evt);
-            }
-            SetFlag<HardEvent::MTE1_M>(lb_evt);
-            WaitFlag<HardEvent::MTE1_M>(lb_evt);
-            MmadParams mad{};
-            mad.m = 16;
-            mad.n = 256;
-            mad.k = 128;
-            mad.cmatrixSource = false;
-            mad.cmatrixInitVal = (step == 0U);
-            Mmad(l0c, l0a[step * 2048U], l0b[lbi], mad);
-            if (dual_m) {
-                Mmad(l0c[4096U], l0a[kDualOff + step * 2048U], l0b[lbi], mad);
-            }
-            if (step == kKcSteps * 4U - 1U) {
-                PipeBarrier<PIPE_M>();
-            }
-            SetFlag<HardEvent::M_MTE1>(lb_evt);
+        if (sub == 0U) {
+            WaitFlag<HardEvent::MTE2_MTE1>(b_evt);
         }
+        const uint32_t lbi = s & 1U;
+        const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
+        WaitFlag<HardEvent::M_MTE1>(lb_evt);
+        const uint32_t k_sub_off = sub * 4096U;
+        #pragma unroll
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            LoadDataWithTranspose(l0b[lbi][i * 8192U], b1[bi][k_sub_off + i * 1024U], trans);
+        }
+        if (sub == 3U && kc + 2U < kKcSteps) {
+            SetFlag<HardEvent::MTE1_MTE2>(b_evt);
+        }
+        SetFlag<HardEvent::MTE1_M>(lb_evt);
+    };
+    issue_dir_b(0U);
+    for (uint32_t step = 0U; step < kTotalSteps; ++step) {
+        const uint32_t lbi = step & 1U;
+        const event_t lb_evt = lbi ? EVENT_ID4 : EVENT_ID3;
+        if (step + 1U < kTotalSteps) {
+            issue_dir_b(step + 1U);
+        }
+        if (step == 0U) {
+            WaitFlag<HardEvent::MTE1_M>(EVENT_ID2);
+        }
+        WaitFlag<HardEvent::MTE1_M>(lb_evt);
+        MmadParams mad{};
+        mad.m = 16;
+        mad.n = 256;
+        mad.k = 128;
+        mad.cmatrixSource = false;
+        mad.cmatrixInitVal = (step == 0U);
+        Mmad(l0c, l0a[step * 2048U], l0b[lbi], mad);
+        if (dual_m) {
+            Mmad(l0c[4096U], l0a[kDualOff + step * 2048U], l0b[lbi], mad);
+        }
+        if (step == kTotalSteps - 1U) {
+            PipeBarrier<PIPE_M>();
+        }
+        SetFlag<HardEvent::M_MTE1>(lb_evt);
     }
     WaitFlag<HardEvent::M_MTE1>(EVENT_ID3);
     WaitFlag<HardEvent::M_MTE1>(EVENT_ID4);

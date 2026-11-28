@@ -104,7 +104,7 @@ __aicore__ inline __gm__ int32_t* Red2AgReady(
 __aicore__ inline constexpr bool IsTp16Red2Rs384(int32_t ranks, int64_t rows, bool quad4)
 {
 #if defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
-    return (ranks == 16) && quad4 && (rows >= 1) && (rows <= 32);
+    return (ranks == 16) && quad4 && (rows >= 1) && (rows <= 16);
 #else
     (void)ranks;
     (void)rows;
@@ -1041,6 +1041,117 @@ __aicore__ inline uint32_t AssignExpertOwnersFast16(
         }
         if (pass > 0U && !moved) {
             break;
+        }
+    }
+    uint32_t max_blk = 0U;
+    for (uint32_t r = 0U; r < 16U; ++r) {
+        if (r_blk[r] > max_blk) {
+            max_blk = r_blk[r];
+        }
+    }
+    if (max_blk > 6U) {
+        uint8_t r_items[16][16];
+        uint8_t r_n[16] = {};
+        for (uint32_t idx = 0U; idx < n_act; ++idx) {
+            const uint32_t own = act_own[idx];
+            if (r_n[own] < 16U) {
+                r_items[own][r_n[own]++] = static_cast<uint8_t>(idx);
+            }
+        }
+        for (uint32_t iter = 0U; iter < 4U; ++iter) {
+            uint32_t hi_r = 0U;
+            uint32_t hi_b = 0U;
+            for (uint32_t r = 0U; r < 16U; ++r) {
+                if (r_blk[r] > hi_b) {
+                    hi_b = r_blk[r];
+                    hi_r = r;
+                }
+            }
+            if (hi_b <= 6U) {
+                break;
+            }
+            int32_t best_i1 = -1;
+            int32_t best_i2 = -1;
+            uint32_t best_mid = 0U;
+            uint32_t best_lo = 0U;
+            uint32_t best_key = 0xFFFFFFFFU;
+            const uint32_t n1 = r_n[hi_r];
+            for (uint32_t k1 = 0U; k1 < n1; ++k1) {
+                const uint32_t i1 = r_items[hi_r][k1];
+                const uint32_t hm1 = act_hr[i1];
+                const uint32_t mid = (hi_r == hm1) ? act_mr[i1] : hm1;
+                const uint32_t c1 = act_c[i1];
+                const uint32_t b1 = act_b[i1];
+                if (mid == hi_r || b1 > 1U) {
+                    continue;
+                }
+                if (r_blk[mid] + 1U < hi_b && r_ecnt[mid] < 16U && r_rcnt[mid] + c1 <= 256U) {
+                    const uint32_t k = (r_blk[mid] << 12U) | (mid << 8U) | i1;
+                    if (k < best_key) {
+                        best_key = k;
+                        best_i1 = static_cast<int32_t>(i1);
+                        best_i2 = -1;
+                        best_lo = mid;
+                    }
+                    continue;
+                }
+                if (best_i1 >= 0 && best_i2 < 0) {
+                    continue;
+                }
+                if (r_blk[mid] >= hi_b) {
+                    continue;
+                }
+                const uint32_t n2 = r_n[mid];
+                for (uint32_t k2 = 0U; k2 < n2; ++k2) {
+                    const uint32_t i2 = r_items[mid][k2];
+                    const uint32_t hm2 = act_hr[i2];
+                    const uint32_t lo = (mid == hm2) ? act_mr[i2] : hm2;
+                    const uint32_t c2 = act_c[i2];
+                    const uint32_t b2 = act_b[i2];
+                    if (lo == mid || lo == hi_r || b2 > 1U ||
+                        r_blk[lo] + 1U >= hi_b || r_ecnt[lo] >= 16U ||
+                        r_rcnt[lo] + c2 > 256U || r_rcnt[mid] + c1 > 256U + c2) {
+                        continue;
+                    }
+                    const uint32_t k = (1U << 20U) | (r_blk[lo] << 12U) | (lo << 8U) | i1;
+                    if (k < best_key) {
+                        best_key = k;
+                        best_i1 = static_cast<int32_t>(i1);
+                        best_i2 = static_cast<int32_t>(i2);
+                        best_mid = mid;
+                        best_lo = lo;
+                    }
+                }
+            }
+            if (best_i1 < 0) {
+                break;
+            }
+            auto move_item = [&](uint32_t idx, uint32_t src, uint32_t dst) __aicore__ {
+                const uint32_t c = act_c[idx];
+                const uint32_t b = act_b[idx];
+                act_own[idx] = static_cast<uint8_t>(dst);
+                r_ecnt[src]--;
+                r_ecnt[dst]++;
+                r_rcnt[src] -= c;
+                r_rcnt[dst] += c;
+                r_blk[src] -= b;
+                r_blk[dst] += b;
+                for (uint32_t p = 0U; p < r_n[src]; ++p) {
+                    if (r_items[src][p] == idx) {
+                        r_items[src][p] = r_items[src][--r_n[src]];
+                        break;
+                    }
+                }
+                if (r_n[dst] < 16U) {
+                    r_items[dst][r_n[dst]++] = static_cast<uint8_t>(idx);
+                }
+            };
+            if (best_i2 >= 0) {
+                move_item(static_cast<uint32_t>(best_i2), best_mid, best_lo);
+                move_item(static_cast<uint32_t>(best_i1), hi_r, best_mid);
+            } else {
+                move_item(static_cast<uint32_t>(best_i1), hi_r, best_lo);
+            }
         }
     }
     return n_act;

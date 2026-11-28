@@ -151,6 +151,7 @@ def _r4_flags(world_size: int = 16) -> tuple[str, ...]:
             "-DK112612_SPLIT_P1_OPT=1",
             "-DK112808_PULL_RED2=1",
             "-DK112808_PULL_RED1=1",
+            "-DK112186_MLA_TAIL_FAST=1",
             "-DK112854_TP16_PROLOG_PAR=1",
             "-DK112860_KNOWN_RED1_EPOCH=1",
             "-DK113000_BRIDGE_GATE_OVERLAP=1",

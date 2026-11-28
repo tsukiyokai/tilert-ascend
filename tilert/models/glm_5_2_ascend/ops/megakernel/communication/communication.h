@@ -22,7 +22,7 @@ constexpr uint32_t kExpertShift = (WORLD_SIZE == 16) ? 4U : 5U;
 #endif
 
 constexpr int64_t kCommunicationHidden = 6144;
-constexpr int64_t kCommunicationMaximumRows = 64;
+constexpr int64_t kCommunicationMaximumRows = 32;
 constexpr int32_t kCommunicationMaximumRanks = 16;
 constexpr uint64_t kCommunicationCacheLine = 128;
 constexpr int64_t kCommunicationChunk = 2048;

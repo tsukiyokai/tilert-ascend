@@ -85,6 +85,7 @@ protected:
     uint64_t queryL1Mte2BufIdx_ = 0;
     uint64_t queryL1Mte1BufIdx_ = 0;
     uint64_t l0BufIdx_ = 0;
+    uint64_t keyL0BufIdx_ = 0;
 
     ConstInfo constInfo_;
 
@@ -133,6 +134,139 @@ __aicore__ inline void LightningIndexerServiceCube<LIT>::ComputeMm1(const LIComm
     uint64_t s2GmBaseOffset = runInfo.s2Idx * constInfo_.s2BaseSize;
     uint64_t s1gProcessSize = runInfo.actMBaseSize;
     uint64_t s2ProcessSize = runInfo.actualSingleProcessSInnerSize;
+    if (s2ProcessSize > 0 && s1gProcessSize > 0 && s1gProcessSize <= M_BASIC_BLOCK) {
+        auto issue_key_l1 = [&](uint64_t gmOff) __aicore__ -> uint64_t {
+            const uint64_t kSlot = keyL1BufIdx_ % KEY_BUF_NUM;
+            WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + kSlot);
+            const uint64_t s2L1Sz =
+                gmOff + S2_BASIC_BLOCK > s2ProcessSize ? s2ProcessSize - gmOff : S2_BASIC_BLOCK;
+            if (PAGE_ATTENTION) {
+                KeyNd2NzForPA(s2L1Sz, s2GmBaseOffset + gmOff, runInfo);
+            } else {
+                KeyNd2Nz(s2L1Sz, gmOff, runInfo);
+            }
+            SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + kSlot);
+            keyL1BufIdx_++;
+            return kSlot;
+        };
+        auto issue_key_l0 = [&](uint64_t l0Slot, uint64_t kSlot, uint64_t s2L1Off, uint64_t s2L0Sz) __aicore__ {
+            WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0Slot);
+            const uint64_t keyL1Offset = s2L1Off >= S2_BASIC_BLOCK_L0 ? S2_BASIC_BLOCK_L0 * D_BASIC_BLOCK_L0 : 0;
+            LoadData2DParams loadData2DParams;
+            loadData2DParams.startIndex = 0;
+            loadData2DParams.repeatTimes = CeilDiv(s2L0Sz, BLOCK_CUBE) * CeilDiv(constInfo_.headDim, BLOCK_CUBE);
+            loadData2DParams.srcStride = 1;
+            loadData2DParams.dstGap = 0;
+            loadData2DParams.ifTranspose = false;
+            LoadData(keyL0_[l0Slot * L0AB_BUFFER_OFFSET],
+                     keyL1_[kSlot * KEY_BUFFER_OFFSET + keyL1Offset], loadData2DParams);
+            SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT + l0Slot);
+        };
+        auto run_mm_fix = [&](uint64_t qSlot, uint64_t kL0Slot, uint64_t s1gL1Off, uint64_t s1gL0Sz,
+                              uint64_t s2GmOff, uint64_t s2L1Off, uint64_t s2L0Sz) __aicore__ {
+            MmadParams mmadParams;
+            mmadParams.m = CeilAlign(s1gL0Sz, BLOCK_CUBE);
+            mmadParams.n = s2L0Sz;
+            mmadParams.k = constInfo_.headDim;
+            mmadParams.cmatrixInitVal = true;
+            mmadParams.cmatrixSource = false;
+            mmadParams.unitFlag = 0b11;
+            const uint64_t cSlot = l0BufIdx_ % L0_BUF_NUM;
+            Mmad(cL0_[cSlot * L0C_BUFFER_OFFSET], queryL0_[qSlot * L0AB_BUFFER_OFFSET],
+                 keyL0_[kL0Slot * L0AB_BUFFER_OFFSET], mmadParams);
+            if ((mmadParams.m / 16) * (mmadParams.n / 16) < 10) {
+                PipeBarrier<PIPE_M>();
+            }
+            Fixp(s1gL1Off, s2GmOff + s2L1Off, s1gL0Sz, s2L0Sz, runInfo);
+            l0BufIdx_++;
+        };
+
+        if (runInfo.isFirstS2InnerLoop) {
+            queryL1Mte2BufIdx_++;
+            queryL1Mte1BufIdx_ = queryL1Mte2BufIdx_;
+            WaitFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte2BufIdx_ % QUERY_BUF_NUM);
+            QueryNd2Nz(s1gProcessSize, 0, runInfo);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
+        }
+        uint64_t curKSlot = issue_key_l1(0);
+        if (runInfo.isFirstS2InnerLoop) {
+            WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
+            WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 0);
+            WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 1);
+            const uint64_t m0Sz = s1gProcessSize > M_BASIC_BLOCK_L0 ? M_BASIC_BLOCK_L0 : s1gProcessSize;
+            LoadData3DParamsV2<Q_T> lq{};
+            lq.l1H = CeilDiv(s1gProcessSize, BLOCK_CUBE);
+            lq.l1W = BLOCK_CUBE;
+            lq.channelSize = constInfo_.headDim;
+            lq.padList[0] = 0; lq.padList[1] = 0; lq.padList[2] = 0; lq.padList[3] = 255;
+            lq.mExtension = CeilAlign(m0Sz, BLOCK_CUBE);
+            lq.kExtension = constInfo_.headDim;
+            lq.mStartPt = 0;
+            lq.kStartPt = 0;
+            lq.strideW = 1; lq.strideH = 1;
+            lq.filterW = 1; lq.filterSizeW = 0;
+            lq.filterH = 1; lq.filterSizeH = 0;
+            lq.dilationFilterW = 1; lq.dilationFilterH = 1;
+            lq.enTranspose = 0; lq.fMatrixCtrl = 0;
+            LoadData<Q_T, LOAD3DV2_CONFIG>(
+                queryL0_[0], queryL1_[(queryL1Mte1BufIdx_ % QUERY_BUF_NUM) * QUERY_BUFFER_OFFSET], lq);
+            if (s1gProcessSize > M_BASIC_BLOCK_L0) {
+                const uint64_t m1Sz = s1gProcessSize - M_BASIC_BLOCK_L0;
+                lq.mExtension = CeilAlign(m1Sz, BLOCK_CUBE);
+                lq.mStartPt = M_BASIC_BLOCK_L0;
+                LoadData<Q_T, LOAD3DV2_CONFIG>(
+                    queryL0_[L0AB_BUFFER_OFFSET],
+                    queryL1_[(queryL1Mte1BufIdx_ % QUERY_BUF_NUM) * QUERY_BUFFER_OFFSET], lq);
+            }
+            SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
+            SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 0);
+            SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 1);
+            SetFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte1BufIdx_ % QUERY_BUF_NUM);
+        }
+        const uint64_t m0Sz = s1gProcessSize > M_BASIC_BLOCK_L0 ? M_BASIC_BLOCK_L0 : s1gProcessSize;
+        const bool hasM1 = (s1gProcessSize > M_BASIC_BLOCK_L0);
+        const uint64_t m1Sz = hasM1 ? (s1gProcessSize - M_BASIC_BLOCK_L0) : 0;
+        for (uint64_t s2GmOffset = 0; s2GmOffset < s2ProcessSize; s2GmOffset += S2_BASIC_BLOCK) {
+            const uint64_t s2L1RealSize =
+                s2GmOffset + S2_BASIC_BLOCK > s2ProcessSize ? s2ProcessSize - s2GmOffset : S2_BASIC_BLOCK;
+            uint64_t nextKSlot = 0;
+            if (s2GmOffset + S2_BASIC_BLOCK < s2ProcessSize) {
+                nextKSlot = issue_key_l1(s2GmOffset + S2_BASIC_BLOCK);
+            }
+            WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + curKSlot);
+            const uint64_t sz0 = s2L1RealSize > S2_BASIC_BLOCK_L0 ? S2_BASIC_BLOCK_L0 : s2L1RealSize;
+            const bool hasSub1 = (s2L1RealSize > S2_BASIC_BLOCK_L0);
+            const uint64_t sz1 = hasSub1 ? (s2L1RealSize - S2_BASIC_BLOCK_L0) : 0;
+            const uint64_t l0Slot0 = keyL0BufIdx_ & 1ULL;
+            issue_key_l0(l0Slot0, curKSlot, 0, sz0);
+            if (hasSub1) {
+                issue_key_l0(l0Slot0 ^ 1ULL, curKSlot, S2_BASIC_BLOCK_L0, sz1);
+            }
+            SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + curKSlot);
+            if (runInfo.isFirstS2InnerLoop && s2GmOffset == 0) {
+                WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
+            }
+            WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT + l0Slot0);
+            run_mm_fix(0, l0Slot0, 0, m0Sz, s2GmOffset, 0, sz0);
+            if (hasM1) {
+                run_mm_fix(1, l0Slot0, M_BASIC_BLOCK_L0, m1Sz, s2GmOffset, 0, sz0);
+            }
+            SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0Slot0);
+            keyL0BufIdx_++;
+            if (hasSub1) {
+                const uint64_t l0Slot1 = l0Slot0 ^ 1ULL;
+                WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT + l0Slot1);
+                run_mm_fix(0, l0Slot1, 0, m0Sz, s2GmOffset, S2_BASIC_BLOCK_L0, sz1);
+                if (hasM1) {
+                    run_mm_fix(1, l0Slot1, M_BASIC_BLOCK_L0, m1Sz, s2GmOffset, S2_BASIC_BLOCK_L0, sz1);
+                }
+                SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0Slot1);
+                keyL0BufIdx_++;
+            }
+            curKSlot = nextKSlot;
+        }
+        return;
+    }
     for (uint64_t s2GmOffset = 0; s2GmOffset < s2ProcessSize; s2GmOffset += S2_BASIC_BLOCK) {
         WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
         uint64_t s2L1RealSize =

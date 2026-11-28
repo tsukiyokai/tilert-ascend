@@ -819,7 +819,7 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo& sfaCube
 #else
         const bool enableQvL1 = (sfaCubeConstInfo.qSeqSize >= 20U);
 #endif
-        if (enableQvL1 && mSize <= 16U) {
+        if (enableQvL1 && mSize <= 16U && kL1Loops <= 2U) {
             if (totalStepsQv == 0U) {
                 return;
             }
@@ -918,6 +918,18 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo& sfaCube
                 SetFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
                 WaitFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
             }
+            WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+            WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+            {
+                LoadData2DParams loadQ{};
+                loadQ.repeatTimes = 36;
+                loadQ.srcStride = 1;
+                LoadData(aL0TensorPingPong, l1QPTensor, loadQ);
+            }
+            SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
+            SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
+            SetFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+            SetFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
             for (uint32_t nL1 = 0U; nL1 < nL1Loops; nL1++) {
                 if (nL1 + 1U == nL1Loops) {
                     nL1Size = nSize - (nL1Loops - 1U) * N_SPLIT_SIZE;
@@ -925,23 +937,32 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo& sfaCube
                 }
                 for (uint32_t kL1 = 0U; kL1 < kL1Loops; kL1++) {
                     const uint32_t curStep = nL1 * 2U + kL1;
-                    LocalTensor<Q_T> aL1Tensor = l1QPTensor[kL1 * 4608U];
                     const KvTicket nextTicket =
                         (curStep + 1U < totalStepsQv) ? issue_kv_mm1_qv(curStep + 1U) : KvTicket{0U, L1_EVENT4, false};
                     WaitFlag<HardEvent::MTE2_MTE1>(curTicket.ev);
                     bL1Tensor = l1KVTensor[curTicket.l1Off];
                     LocalTensor cL0Tensor =
                         cL0TensorPingPong[(sfaL0CBufferIndex % 2U) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
-                    for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
-                        WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
-                        LocalTensor<KV_T> aL0Tensor =
-                            aL0TensorPingPong[(abL0BufIter % 2U) * (L0A_PP_SIZE / sizeof(KV_T))];
-                        LoadDataMm1A(aL0Tensor, aL1Tensor, kL0, kL0Size, mL1SizeAlign, kL0Size);
+                    auto issue_mm1_b = [&](uint32_t slot, uint32_t kIdx) __aicore__ {
+                        WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(slot));
                         LocalTensor<KV_T> bL0Tensor =
-                            bL0TensorPingPong[(abL0BufIter % 2U) * (L0B_PP_SIZE / sizeof(KV_T))];
-                        LoadDataMm1B(bL0Tensor, bL1Tensor, kL0, kL0Size, kL0Size, nL1SizeAlign);
-                        SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
-                        WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
+                            bL0TensorPingPong[slot * (L0B_PP_SIZE / sizeof(KV_T))];
+                        LoadDataMm1B(bL0Tensor, bL1Tensor, kIdx, kL0Size, kL0Size, nL1SizeAlign);
+                        SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(slot));
+                    };
+                    issue_mm1_b(abL0BufIter & 1U, 0U);
+                    for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
+                        const uint32_t curSlot = abL0BufIter & 1U;
+                        if (kL0 + 1U < kL0Loops) {
+                            issue_mm1_b(curSlot ^ 1U, kL0 + 1U);
+                        }
+                        if (nL1 == 0U && kL1 == 0U && kL0 == 0U) {
+                            WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
+                        }
+                        WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(curSlot));
+                        LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[(kL1 * 3U + kL0) * 1536U];
+                        LocalTensor<KV_T> bL0Tensor =
+                            bL0TensorPingPong[curSlot * (L0B_PP_SIZE / sizeof(KV_T))];
                         MmadParams sfaMmadParams;
                         sfaMmadParams.m = mL1SizeAlign;
                         sfaMmadParams.n = nL1SizeAlign;
@@ -953,11 +974,8 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1(const RunInfo& sfaCube
                         if ((sfaMmadParams.m / 16U) * (sfaMmadParams.n / 16U) < 10U) {
                             PipeBarrier<PIPE_M>();
                         }
-                        SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
+                        SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(curSlot));
                         abL0BufIter++;
-                    }
-                    if (nL1 + 1U == nL1Loops && kL1 == 1U) {
-                        SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
                     }
                     if (kL1 == 1U) {
                         FixpipeParamsV220 fixParams;
@@ -1424,7 +1442,7 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
 #else
         const bool enableQvL1 = (sfaCubeConstInfo.qSeqSize >= 20U);
 #endif
-        if (enableQvL1 && mSize <= 16U) {
+        if (enableQvL1 && mSize <= 16U && kL1Loops <= 2U) {
             if (totalStepsQv == 0U) {
 #ifdef K112516_SFA_V2
                 CrossCoreWaitFlag(sfaCubeConstInfo.syncV1C2);
@@ -1529,6 +1547,10 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
 #else
             KvTicket2 curTicket = issue_kv_mm2_qv(0U, 0U);
 #endif
+            WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+            WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+            SetFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+            SetFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
             for (uint32_t nL1 = 0U; nL1 < nL1Loops; nL1++) {
                 if (nL1 + 1U == nL1Loops) {
                     nL1Size = nSize - (nL1Loops - 1U) * N_SPLIT_SIZE;
@@ -1568,24 +1590,30 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
                     const KvTicket2 nextTicket =
                         (next_n < nL1Loops) ? issue_kv_mm2_qv(next_n, next_k1) : KvTicket2{0U, L1_EVENT4, false};
 #endif
-                    if (!curTicket.cached) {
-                        WaitFlag<HardEvent::MTE2_MTE1>(curTicket.ev);
-                    }
                     if (nL1 == 0U) {
                         WaitFlag<HardEvent::MTE2_MTE1>(pEv);
+                        LoadData2DParams loadP{};
+                        loadP.repeatTimes = static_cast<uint8_t>(SFAAlign(kL1Size, 16U) / 16U);
+                        loadP.srcStride = 1;
+                        LoadData(aL0TensorPingPong[k1 * 4096U], aL1Tensor, loadP);
+                        SetFlag<HardEvent::MTE1_MTE2>(pEv);
+                        SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
+                    }
+                    if (!curTicket.cached) {
+                        WaitFlag<HardEvent::MTE2_MTE1>(curTicket.ev);
                     }
                     bL1Tensor = l1KVTensor[curTicket.l1Off];
                     const uint32_t kL0Step = curTicket.cached ? L1_BLOCK_OFFSET : 16384U;
                     LocalTensor cL0Tensor =
                         cL0TensorPingPong[(sfaL0CBufferIndex % 2U) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
-                    for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
-                        kL0Size = (kL0 + 1U == kL0Loops) ? (kL1Size - (kL0Loops - 1U) * 128U) : 128U;
-                        kL0SizeAlign = SFAAlign(kL0Size, 16U);
-                        WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
+                    auto issue_mm2_b = [&](uint32_t slot, uint32_t kIdx) __aicore__ {
+                        const uint32_t curKL0Sz = (kIdx + 1U == kL0Loops) ? (kL1Size - (kL0Loops - 1U) * 128U) : 128U;
+                        const uint32_t curKL0Al = SFAAlign(curKL0Sz, 16U);
+                        WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(slot));
                         LocalTensor<KV_T> bL0Tensor =
-                            bL0TensorPingPong[(abL0BufIter % 2U) * (L0B_PP_SIZE / sizeof(KV_T))];
+                            bL0TensorPingPong[slot * (L0B_PP_SIZE / sizeof(KV_T))];
                         LoadData3DParamsV2<KV_T> sfaMm2LoadBParams;
-                        sfaMm2LoadBParams.l1H = kL0SizeAlign / 16U;
+                        sfaMm2LoadBParams.l1H = curKL0Al / 16U;
                         sfaMm2LoadBParams.l1W = 16U;
                         sfaMm2LoadBParams.padList[0] = 0;
                         sfaMm2LoadBParams.padList[1] = 0;
@@ -1593,7 +1621,7 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
                         sfaMm2LoadBParams.padList[3] = 255;
                         sfaMm2LoadBParams.mStartPt = 0;
                         sfaMm2LoadBParams.kStartPt = 0;
-                        sfaMm2LoadBParams.mExtension = kL0SizeAlign;
+                        sfaMm2LoadBParams.mExtension = curKL0Al;
                         sfaMm2LoadBParams.kExtension = nL1SizeAlign;
                         sfaMm2LoadBParams.strideW = 1;
                         sfaMm2LoadBParams.strideH = 1;
@@ -1606,38 +1634,23 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
                         sfaMm2LoadBParams.enTranspose = 1;
                         sfaMm2LoadBParams.fMatrixCtrl = 0;
                         sfaMm2LoadBParams.channelSize = nL1SizeAlign;
-                        LoadData<KV_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[kL0 * kL0Step], sfaMm2LoadBParams);
-
-                        LocalTensor<KV_T> aL0Tensor =
-                            aL0TensorPingPong[(abL0BufIter % 2U) * (L0A_PP_SIZE / sizeof(KV_T))];
-                        LoadData3DParamsV2<KV_T> sfaMm2LoadAParams;
-                        sfaMm2LoadAParams.padList[0] = 0;
-                        sfaMm2LoadAParams.padList[1] = 0;
-                        sfaMm2LoadAParams.padList[2] = 0;
-                        sfaMm2LoadAParams.padList[3] = 255;
-                        sfaMm2LoadAParams.l1H = mL1SizeAlign / 16U;
-                        sfaMm2LoadAParams.l1W = 16U;
-                        sfaMm2LoadAParams.mExtension = mL1SizeAlign;
-                        sfaMm2LoadAParams.kExtension = kL0SizeAlign;
-                        sfaMm2LoadAParams.mStartPt = 0;
-                        sfaMm2LoadAParams.kStartPt = 0;
-                        sfaMm2LoadAParams.strideW = 1;
-                        sfaMm2LoadAParams.strideH = 1;
-                        sfaMm2LoadAParams.filterW = 1;
-                        sfaMm2LoadAParams.filterSizeW = false;
-                        sfaMm2LoadAParams.filterH = 1;
-                        sfaMm2LoadAParams.filterSizeH = false;
-                        sfaMm2LoadAParams.enTranspose = 0;
-                        sfaMm2LoadAParams.fMatrixCtrl = 0;
-                        sfaMm2LoadAParams.dilationFilterW = 1;
-                        sfaMm2LoadAParams.dilationFilterH = 1;
-                        sfaMm2LoadAParams.channelSize = kL0SizeAlign;
-                        LoadData<KV_T, LOAD3DV2_CONFIG>(aL0Tensor, aL1Tensor[kL0 * 128U * mL1SizeAlign],
-                                                        sfaMm2LoadAParams);
-
-                        SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
-                        WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
-
+                        LoadData<KV_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[kIdx * kL0Step], sfaMm2LoadBParams);
+                        SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(slot));
+                    };
+                    issue_mm2_b(abL0BufIter & 1U, 0U);
+                    for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
+                        kL0Size = (kL0 + 1U == kL0Loops) ? (kL1Size - (kL0Loops - 1U) * 128U) : 128U;
+                        const uint32_t curSlot = abL0BufIter & 1U;
+                        if (kL0 + 1U < kL0Loops) {
+                            issue_mm2_b(curSlot ^ 1U, kL0 + 1U);
+                        }
+                        if (nL1 == 0U && kL0 == 0U) {
+                            WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
+                        }
+                        WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(curSlot));
+                        LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[k1 * 4096U + kL0 * 2048U];
+                        LocalTensor<KV_T> bL0Tensor =
+                            bL0TensorPingPong[curSlot * (L0B_PP_SIZE / sizeof(KV_T))];
                         MmadParams sfaMmadParams;
                         sfaMmadParams.m = mL1SizeAlign;
                         sfaMmadParams.n = nL1SizeAlign;
@@ -1649,11 +1662,8 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm2(const RunInfo& sfaCube
                         if (((sfaMmadParams.m / 16U) * (sfaMmadParams.n / 16U)) < 10U) {
                             PipeBarrier<PIPE_M>();
                         }
-                        SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
+                        SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(curSlot));
                         abL0BufIter++;
-                    }
-                    if (nL1 + 1U == nL1Loops) {
-                        SetFlag<HardEvent::MTE1_MTE2>(pEv);
                     }
                     if (k1 + 1U == kL1Loops) {
                         if (nL1 == 0U) {
@@ -2244,7 +2254,7 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1Coop(const RunInfo& sfa
 #else
             const bool enableQvL1 = (sfaCubeConstInfo.qSeqSize >= 20U);
 #endif
-            if (enableQvL1 && mSize <= 16U) {
+            if (enableQvL1 && mSize <= 16U && kL1Loops <= 2U) {
                 auto coop_slot_ev = [](uint32_t sl) __aicore__ -> uint32_t {
                     return (sl == 0U) ? L1_EVENT4 : ((sl == 1U) ? L1_EVENT5 : ((sl == 2U) ? L1_EVENT1 : L1_EVENT6));
                 };
@@ -2316,6 +2326,18 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1Coop(const RunInfo& sfa
                     SetFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
                     WaitFlag<HardEvent::MTE2_MTE1>(L1_EVENT0);
                 }
+                WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+                WaitFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
+                {
+                    LoadData2DParams loadQ{};
+                    loadQ.repeatTimes = 36;
+                    loadQ.srcStride = 1;
+                    LoadData(aL0TensorPingPong, l1QPTensor, loadQ);
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
+                SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
+                SetFlag<HardEvent::M_MTE1>(L0AB_EVENT0);
+                SetFlag<HardEvent::M_MTE1>(L0AB_EVENT1);
                 for (uint32_t nL1 = 0U; nL1 < nL1Loops; nL1++) {
                     if (nL1 + 1U == nL1Loops) {
                         nL1Size = nSize - (nL1Loops - 1U) * N_SPLIT_SIZE;
@@ -2323,7 +2345,6 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1Coop(const RunInfo& sfa
                     }
                     for (uint32_t kL1 = 0U; kL1 < kL1Loops; kL1++) {
                         const uint32_t curStep = nL1 * 2U + kL1;
-                        LocalTensor<Q_T> aL1Tensor = l1QPTensor[kL1 * 4608U];
                         const uint32_t nextSlot = prefSlot1;
                         prefSlot1 = (curStep + 2U < totalStepsCoop) ? issue_kv_coop_qv(curStep + 2U) : 0U;
                         const uint32_t curEv = coop_slot_ev(curSlot);
@@ -2331,16 +2352,26 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1Coop(const RunInfo& sfa
                         bL1Tensor = l1KVTensor[curSlot * L1_BLOCK_OFFSET];
                         LocalTensor cL0Tensor =
                             cL0TensorPingPong[(sfaL0CBufferIndex % 2U) * (L0C_PP_SIZE / sizeof(MM_OUT_T))];
-                        for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
-                            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
-                            LocalTensor<KV_T> aL0Tensor =
-                                aL0TensorPingPong[(abL0BufIter % 2U) * (L0A_PP_SIZE / sizeof(KV_T))];
-                            LoadDataMm1A(aL0Tensor, aL1Tensor, kL0, kL0Size, mL1SizeAlign, kL0Size);
+                        auto issue_coop_b = [&](uint32_t slot, uint32_t kIdx) __aicore__ {
+                            WaitFlag<HardEvent::M_MTE1>(Mte1MmABEventId(slot));
                             LocalTensor<KV_T> bL0Tensor =
-                                bL0TensorPingPong[(abL0BufIter % 2U) * (L0B_PP_SIZE / sizeof(KV_T))];
-                            LoadDataMm1B(bL0Tensor, bL1Tensor, kL0, kL0Size, kL0Size, nL1SizeAlign);
-                            SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
-                            WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(abL0BufIter % 2U));
+                                bL0TensorPingPong[slot * (L0B_PP_SIZE / sizeof(KV_T))];
+                            LoadDataMm1B(bL0Tensor, bL1Tensor, kIdx, kL0Size, kL0Size, nL1SizeAlign);
+                            SetFlag<HardEvent::MTE1_M>(Mte1MmABEventId(slot));
+                        };
+                        issue_coop_b(abL0BufIter & 1U, 0U);
+                        for (uint32_t kL0 = 0U; kL0 < kL0Loops; kL0++) {
+                            const uint32_t curBSlot = abL0BufIter & 1U;
+                            if (kL0 + 1U < kL0Loops) {
+                                issue_coop_b(curBSlot ^ 1U, kL0 + 1U);
+                            }
+                            if (nL1 == 0U && kL1 == 0U && kL0 == 0U) {
+                                WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
+                            }
+                            WaitFlag<HardEvent::MTE1_M>(Mte1MmABEventId(curBSlot));
+                            LocalTensor<KV_T> aL0Tensor = aL0TensorPingPong[(kL1 * 3U + kL0) * 1536U];
+                            LocalTensor<KV_T> bL0Tensor =
+                                bL0TensorPingPong[curBSlot * (L0B_PP_SIZE / sizeof(KV_T))];
                             MmadParams sfaMmadParams;
                             sfaMmadParams.m = mL1SizeAlign;
                             sfaMmadParams.n = nL1SizeAlign;
@@ -2352,11 +2383,8 @@ __aicore__ inline void SFAMatmulService<SFAT>::ComputeMm1Coop(const RunInfo& sfa
                             if (((sfaMmadParams.m / 16U) * (sfaMmadParams.n / 16U)) < 10U) {
                                 PipeBarrier<PIPE_M>();
                             }
-                            SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(abL0BufIter % 2U));
+                            SetFlag<HardEvent::M_MTE1>(Mte1MmABEventId(curBSlot));
                             abL0BufIter++;
-                        }
-                        if (nL1 + 1U == nL1Loops && kL1 == 1U) {
-                            SetFlag<HardEvent::MTE1_MTE2>(L1_EVENT0);
                         }
                         if (kL1 == 1U) {
                             FixpipeParamsV220 fixParams;

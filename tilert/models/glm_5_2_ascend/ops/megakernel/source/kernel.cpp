@@ -1690,39 +1690,62 @@ __aicore__ inline void DirectDenseDown24Aic(
     SetFlag<HardEvent::M_MTE1>(EVENT_ID4);
     LoadData2dTransposeParams trans(0, 8, 4, 1, 0, inc);
 
-    for (uint32_t kc = 0U; kc < kDnKcSteps; ++kc) {
+    const uint32_t total_steps = kDnKcSteps * 2U;
+    if (total_steps > 0U) {
         WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
-        DataCopy(b1[0], b_gm[kc * 65536ULL], 32768);
+        DataCopy(b1[0], b_gm[0], 32768);
         SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
-
-        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
-        DataCopy(b1[1], b_gm[kc * 65536ULL + 32768ULL], 32768);
-        SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
-
-        for (uint32_t step = 0U; step < 2U; ++step) {
-            const event_t b_evt = step ? EVENT_ID1 : EVENT_ID0;
-            const event_t lb_evt = step ? EVENT_ID4 : EVENT_ID3;
-            WaitFlag<HardEvent::MTE2_MTE1>(b_evt);
-            WaitFlag<HardEvent::M_MTE1>(lb_evt);
-            #pragma unroll
-            for (uint32_t i = 0U; i < 4U; ++i) {
-                LoadDataWithTranspose(l0b[step][i * 8192U], b1[step][i * 1024U], trans);
+        if (total_steps > 1U) {
+            WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+            DataCopy(b1[1], b_gm[32768ULL], 32768);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+        }
+        WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID3);
+        #pragma unroll
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            LoadDataWithTranspose(l0b[0][i * 8192U], b1[0][i * 1024U], trans);
+        }
+        SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+        SetFlag<HardEvent::MTE1_M>(EVENT_ID3);
+        for (uint32_t s = 0U; s < total_steps; ++s) {
+            const uint32_t slot = s & 1U;
+            const event_t lb_evt = slot ? EVENT_ID4 : EVENT_ID3;
+            if (s + 2U < total_steps) {
+                const uint32_t pslot = (s + 2U) & 1U;
+                const event_t pb_evt = pslot ? EVENT_ID1 : EVENT_ID0;
+                WaitFlag<HardEvent::MTE1_MTE2>(pb_evt);
+                DataCopy(b1[pslot], b_gm[static_cast<uint64_t>(s + 2U) * 32768ULL], 32768);
+                SetFlag<HardEvent::MTE2_MTE1>(pb_evt);
             }
-            SetFlag<HardEvent::MTE1_MTE2>(b_evt);
-            SetFlag<HardEvent::MTE1_M>(lb_evt);
+            if (s + 1U < total_steps) {
+                const uint32_t nslot = (s + 1U) & 1U;
+                const event_t nb_evt = nslot ? EVENT_ID1 : EVENT_ID0;
+                const event_t nlb_evt = nslot ? EVENT_ID4 : EVENT_ID3;
+                WaitFlag<HardEvent::MTE2_MTE1>(nb_evt);
+                WaitFlag<HardEvent::M_MTE1>(nlb_evt);
+                #pragma unroll
+                for (uint32_t i = 0U; i < 4U; ++i) {
+                    LoadDataWithTranspose(l0b[nslot][i * 8192U], b1[nslot][i * 1024U], trans);
+                }
+                SetFlag<HardEvent::MTE1_MTE2>(nb_evt);
+                SetFlag<HardEvent::MTE1_M>(nlb_evt);
+            }
             WaitFlag<HardEvent::MTE1_M>(lb_evt);
             MmadParams mad{};
             mad.m = 16;
             mad.n = 256;
             mad.k = 128;
             mad.cmatrixSource = false;
-            mad.cmatrixInitVal = (kc == 0U && step == 0U);
-            const uint32_t a_off = (kc * 2U + step) * 2048U;
-            Mmad(l0c, l0a[a_off], l0b[step], mad);
+            mad.cmatrixInitVal = (s == 0U);
+            const uint32_t a_off = s * 2048U;
+            Mmad(l0c, l0a[a_off], l0b[slot], mad);
             if (dual_m) {
-                Mmad(l0c[4096U], l0a[16U * kDenseMid + a_off], l0b[step], mad);
+                Mmad(l0c[4096U], l0a[16U * kDenseMid + a_off], l0b[slot], mad);
             }
-            PipeBarrier<PIPE_M>();
+            if (s + 1U == total_steps) {
+                PipeBarrier<PIPE_M>();
+            }
             SetFlag<HardEvent::M_MTE1>(lb_evt);
         }
     }

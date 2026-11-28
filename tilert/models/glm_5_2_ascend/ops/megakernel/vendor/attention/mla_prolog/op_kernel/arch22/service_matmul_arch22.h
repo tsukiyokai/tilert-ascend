@@ -169,29 +169,38 @@ __aicore__ inline void MatmulL0(MMBufParams& bufParam, const LocalTensor<T>& aL1
                                 const LocalTensor<O>& cL0Tensor, const MmadParams& mmadParams,
                                 const uint32_t kL1StepSize, const uint32_t kL1Size = 0)
 {
-    AscendC::WaitFlag<HardEvent::M_MTE1>((bufParam.aL0BufIter & 1u) + L0A_EVENT0);
-    LocalTensor<T> aL0 = aL0Tensor[(bufParam.aL0BufIter & 1u) * (L0A_PP_SIZE / sizeof(T))];
+    (void)kL1Size;
+    const uint32_t aSlot = bufParam.aL0BufIter & 1u;
+    const uint32_t bSlot = bufParam.bL0BufIter & 1u;
+    AscendC::WaitFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
+    AscendC::WaitFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
+    LocalTensor<T> aL0 = aL0Tensor[aSlot * (L0A_PP_SIZE / sizeof(T))];
+    LocalTensor<T> bL0 = bL0Tensor[bSlot * (L0B_PP_SIZE / sizeof(T))];
 
-    LoadDataL1ToL0<T>(aL0, aL1, mmadParams.m, mmadParams.k);
+    if (mmadParams.m == BLOCK_CUBE_SIZE) {
+        LoadData2DParams la{};
+        la.repeatTimes = mmadParams.k / GetC0Num<T>();
+        la.srcStride = 1;
+        LoadData(aL0, aL1, la);
+    } else {
+        LoadDataL1ToL0<T>(aL0, aL1, mmadParams.m, mmadParams.k);
+    }
 
-    AscendC::SetFlag<HardEvent::MTE1_M>((bufParam.aL0BufIter & 1u) + L0A_EVENT0);
-    AscendC::WaitFlag<HardEvent::MTE1_M>((bufParam.aL0BufIter & 1u) + L0A_EVENT0);
-    AscendC::WaitFlag<HardEvent::M_MTE1>((bufParam.bL0BufIter & 1u) + L0B_EVENT0);
-
-    LocalTensor<T> bL0 = bL0Tensor[(bufParam.bL0BufIter & 1u) * (L0B_PP_SIZE / sizeof(T))];
     if constexpr (std::is_same<T, int8_t>::value) {
         LoadDataL1ToL0B(bL0, bL1, mmadParams.k, mmadParams.n, kL1StepSize);
     } else {
         LoadDataL1ToL0<T, true>(bL0, bL1, mmadParams.k, mmadParams.n, kL1StepSize);
     }
 
-    AscendC::SetFlag<HardEvent::MTE1_M>((bufParam.bL0BufIter & 1u) + L0B_EVENT0);
-    AscendC::WaitFlag<HardEvent::MTE1_M>((bufParam.bL0BufIter & 1u) + L0B_EVENT0);
+    AscendC::SetFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
+    AscendC::WaitFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
     Mmad(cL0Tensor, aL0, bL0, mmadParams);
-    PipeBarrier<PIPE_M>();
-    AscendC::SetFlag<HardEvent::M_MTE1>((bufParam.bL0BufIter & 1u) + L0B_EVENT0);
+    if ((mmadParams.m / BLOCK_CUBE_SIZE) * (mmadParams.n / BLOCK_CUBE_SIZE) < 10U) {
+        PipeBarrier<PIPE_M>();
+    }
+    AscendC::SetFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
     bufParam.bL0BufIter++;
-    AscendC::SetFlag<HardEvent::M_MTE1>((bufParam.aL0BufIter & 1u) + L0A_EVENT0);
+    AscendC::SetFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
     bufParam.aL0BufIter++;
 }
 
@@ -280,15 +289,55 @@ __aicore__ inline void MatmulL1(const LocalTensor<O_L0C>& cL0, const LocalTensor
     uint32_t mSize = Align(para.m, BLOCK_CUBE_SIZE);
     uint32_t aOffsetUnit = mSize * para.baseK;
     uint32_t bOffsetUnit = GetC0Num<T>() * para.baseK;
+    if (para.stepK == 0) {
+        return;
+    }
 
+    auto issue_ab = [&](uint32_t aSlot, uint32_t bSlot, int64_t aOff, uint32_t bOff) __aicore__ {
+        AscendC::WaitFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
+        AscendC::WaitFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
+        LocalTensor<T> aL0 = localTensors.aL0Tensor[aSlot * (L0A_PP_SIZE / sizeof(T))];
+        LocalTensor<T> bL0 = localTensors.bL0Tensor[bSlot * (L0B_PP_SIZE / sizeof(T))];
+        if (mmadParams.m == BLOCK_CUBE_SIZE) {
+            LoadData2DParams la{};
+            la.repeatTimes = mmadParams.k / GetC0Num<T>();
+            la.srcStride = 1;
+            LoadData(aL0, aL1[aOff], la);
+        } else {
+            LoadDataL1ToL0<T>(aL0, aL1[aOff], mmadParams.m, mmadParams.k);
+        }
+        if constexpr (std::is_same<T, int8_t>::value) {
+            LoadDataL1ToL0B(bL0, bL1[bOff], mmadParams.k, mmadParams.n, para.kL1StepSize);
+        } else {
+            LoadDataL1ToL0<T, true>(bL0, bL1[bOff], mmadParams.k, mmadParams.n, para.kL1StepSize);
+        }
+        AscendC::SetFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
+    };
+
+    const bool needPipeM = (mmadParams.m / BLOCK_CUBE_SIZE) * (mmadParams.n / BLOCK_CUBE_SIZE) < 10U;
+    issue_ab(bufParam.aL0BufIter & 1u, bufParam.bL0BufIter & 1u, aOffset, bOffset);
     for (int64_t kL0Loops = 0; kL0Loops < para.stepK; kL0Loops++) {
+        const uint32_t aSlot = bufParam.aL0BufIter & 1u;
+        const uint32_t bSlot = bufParam.bL0BufIter & 1u;
+        if (kL0Loops + 1 < para.stepK) {
+            issue_ab(aSlot ^ 1u, bSlot ^ 1u, aOffset + aOffsetUnit, bOffset + bOffsetUnit);
+        }
+        AscendC::WaitFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
+        LocalTensor<T> aL0 = localTensors.aL0Tensor[aSlot * (L0A_PP_SIZE / sizeof(T))];
+        LocalTensor<T> bL0 = localTensors.bL0Tensor[bSlot * (L0B_PP_SIZE / sizeof(T))];
         mmadParams.cmatrixInitVal = ((kL0Loops == 0) && (kL1 == 0));
         if constexpr (enUnitFlag) {
             mmadParams.unitFlag =
                 (kL1 == kL1Loops - 1) && (kL0Loops == para.stepK - 1) ? UNIT_FLAG_SET : UNIT_FLAG_CHECK;
         }
-        MatmulL0<T, O_L0C, S>(bufParam, aL1[aOffset], bL1[bOffset], localTensors.aL0Tensor, localTensors.bL0Tensor, cL0,
-                              mmadParams, para.kL1StepSize, para.k);
+        Mmad(cL0, aL0, bL0, mmadParams);
+        if (needPipeM) {
+            PipeBarrier<PIPE_M>();
+        }
+        AscendC::SetFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
+        AscendC::SetFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
+        bufParam.bL0BufIter++;
+        bufParam.aL0BufIter++;
         bOffset += bOffsetUnit;
         aOffset += aOffsetUnit;
     }
@@ -439,23 +488,84 @@ __aicore__ inline void MatmulFullLoad(const GlobalTensor<O>& tensorCGm, const Gl
 
     MmadParams mmadParams = MmadParams(mSize, nSplitSizeAct, para.k, UNIT_FLAG_DISABLE, false, true);
 
-    for (uint32_t n = 0; n < nloops; n++) {
-        if (n == nloops - 1) {
-            nSplitSizeAct = para.n - nSplitSize * (nloops - 1);
-            mmadParams.n = nSplitSizeAct;
+    if (nloops > 0U && mSize * para.k * sizeof(T) <= L0A_PP_SIZE) {
+        const uint32_t aSlot = bufParam.aL0BufIter & 1u;
+        AscendC::WaitFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
+        LocalTensor<T> aL0 = localTensors.aL0Tensor[aSlot * (L0A_PP_SIZE / sizeof(T))];
+        if (mSize == BLOCK_CUBE_SIZE) {
+            LoadData2DParams la{};
+            la.repeatTimes = para.k / GetC0Num<T>();
+            la.srcStride = 1;
+            LoadData(aL0, aL1, la);
+        } else {
+            LoadDataL1ToL0<T>(aL0, aL1, mSize, para.k);
         }
+        AscendC::SetFlag<HardEvent::MTE1_M>(aSlot + L0A_EVENT0);
 
-        if constexpr (enUnitFlag) {
-            mmadParams.unitFlag = UNIT_FLAG_SET;
+        auto issue_b = [&](uint32_t bSlot, uint32_t nIdx) __aicore__ {
+            const uint32_t curN = (nIdx == nloops - 1U) ? (para.n - nSplitSize * (nloops - 1U)) : nSplitSize;
+            AscendC::WaitFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
+            LocalTensor<T> bL0 = localTensors.bL0Tensor[bSlot * (L0B_PP_SIZE / sizeof(T))];
+            if constexpr (std::is_same<T, int8_t>::value) {
+                LoadDataL1ToL0B(bL0, bL1[para.k * nIdx * nSplitSize], para.k, curN, para.kL1StepSize);
+            } else {
+                LoadDataL1ToL0<T, true>(bL0, bL1[para.k * nIdx * nSplitSize], para.k, curN, para.kL1StepSize);
+            }
+            AscendC::SetFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
+        };
+
+        issue_b(bufParam.bL0BufIter & 1u, 0U);
+        for (uint32_t n = 0; n < nloops; n++) {
+            const uint32_t bSlot = bufParam.bL0BufIter & 1u;
+            if (n + 1U < nloops) {
+                issue_b(bSlot ^ 1u, n + 1U);
+            }
+            if (n == nloops - 1U) {
+                nSplitSizeAct = para.n - nSplitSize * (nloops - 1U);
+                mmadParams.n = nSplitSizeAct;
+            }
+            if constexpr (enUnitFlag) {
+                mmadParams.unitFlag = UNIT_FLAG_SET;
+            }
+            if (n == 0U) {
+                AscendC::WaitFlag<HardEvent::MTE1_M>(aSlot + L0A_EVENT0);
+            }
+            AscendC::WaitFlag<HardEvent::MTE1_M>(bSlot + L0B_EVENT0);
+            AscendC::WaitFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
+            LocalTensor<O_L0C> cL0 = localTensors.cL0Tensor[(bufParam.cL0BufIter & 1u) * (L0C_PP_SIZE / sizeof(O_L0C))];
+            LocalTensor<T> bL0 = localTensors.bL0Tensor[bSlot * (L0B_PP_SIZE / sizeof(T))];
+            Mmad(cL0, aL0, bL0, mmadParams);
+            if ((mmadParams.m / BLOCK_CUBE_SIZE) * (mmadParams.n / BLOCK_CUBE_SIZE) < 10U) {
+                PipeBarrier<PIPE_M>();
+            }
+            AscendC::SetFlag<HardEvent::M_MTE1>(bSlot + L0B_EVENT0);
+            bufParam.bL0BufIter++;
+            GetTensorC<T, O, O_L0C, enUnitFlag>(tensorCGm[n * nSplitSize], cL0, para.m, nSplitSizeAct, mSize, para.orgKc,
+                                                bufParam);
+            AscendC::SetFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
+            bufParam.cL0BufIter++;
         }
-        AscendC::WaitFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
-        LocalTensor<O_L0C> cL0 = localTensors.cL0Tensor[(bufParam.cL0BufIter & 1u) * (L0C_PP_SIZE / sizeof(O_L0C))];
-        MatmulL0<T, O_L0C, S>(bufParam, aL1, bL1[para.k * n * nSplitSize], localTensors.aL0Tensor,
-                              localTensors.bL0Tensor, cL0, mmadParams, para.kL1StepSize);
-        GetTensorC<T, O, O_L0C, enUnitFlag>(tensorCGm[n * nSplitSize], cL0, para.m, nSplitSizeAct, mSize, para.orgKc,
-                                            bufParam);
-        AscendC::SetFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
-        bufParam.cL0BufIter++;
+        AscendC::SetFlag<HardEvent::M_MTE1>(aSlot + L0A_EVENT0);
+        bufParam.aL0BufIter++;
+    } else {
+        for (uint32_t n = 0; n < nloops; n++) {
+            if (n == nloops - 1) {
+                nSplitSizeAct = para.n - nSplitSize * (nloops - 1);
+                mmadParams.n = nSplitSizeAct;
+            }
+
+            if constexpr (enUnitFlag) {
+                mmadParams.unitFlag = UNIT_FLAG_SET;
+            }
+            AscendC::WaitFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
+            LocalTensor<O_L0C> cL0 = localTensors.cL0Tensor[(bufParam.cL0BufIter & 1u) * (L0C_PP_SIZE / sizeof(O_L0C))];
+            MatmulL0<T, O_L0C, S>(bufParam, aL1, bL1[para.k * n * nSplitSize], localTensors.aL0Tensor,
+                                  localTensors.bL0Tensor, cL0, mmadParams, para.kL1StepSize);
+            GetTensorC<T, O, O_L0C, enUnitFlag>(tensorCGm[n * nSplitSize], cL0, para.m, nSplitSizeAct, mSize, para.orgKc,
+                                                bufParam);
+            AscendC::SetFlag<HardEvent::FIX_M>((bufParam.cL0BufIter & 1u) + L0C_EVENT0);
+            bufParam.cL0BufIter++;
+        }
     }
 
     AscendC::SetFlag<HardEvent::MTE1_MTE2>((bufParam.bL1BufIter & 1u) + B_EVENT0);
