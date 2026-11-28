@@ -723,7 +723,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                         SHMEM_HEAP_BYTES,
                     )
                     with torch.npu.stream(runner.cap_stream):
-                        runner.target_win = Window(runner.tree_lib, max(WIDTHS))
+                        runner.target_win = Window(runner.tree_lib, max(runner.width * 2, 32))
                         runner.l78_win = Window(runner.tree_lib, 32)
                     steps_layers = runner._build_chain_steps(runner.l0_normed, runner.t_emb_out)
                     chain_steps_buf = runner.arena.bind_chain_step_buffers(MAIN_LAYERS)

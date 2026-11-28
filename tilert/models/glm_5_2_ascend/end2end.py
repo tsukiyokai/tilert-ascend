@@ -506,7 +506,7 @@ class Glm52AscendShowHands:
         w = self.width
         self.cap_stream = torch.npu.Stream(device=dev)
         with torch.npu.stream(self.cap_stream):
-            self.target_win = Window(self.tree_lib, max(WIDTHS))
+            self.target_win = Window(self.tree_lib, max(w * 2, 32))
             self.l78_win = Window(self.tree_lib, 32)
 
         def alloc_buf(shape, dtype, align=64):

@@ -5756,7 +5756,9 @@ __aicore__ inline void RunTargetHeadResolve(
             const int32_t n32_start = cid * q_n + (cid < r_n ? cid : r_n);
             const int64_t b_base = static_cast<int64_t>(n32_start) * kSteps * kBChunk;
             const int64_t my_elems = static_cast<int64_t>(my_n32) * kSteps * kBChunk;
-            const int32_t n_batches = (my_n32 + kBatch - 1) / kBatch;
+            const int32_t dual_m = (eff > 16 && eff <= 32) ? 1 : 0;
+            const int32_t eff_batch = dual_m ? 2 : kBatch;
+            const int32_t n_batches = (my_n32 + eff_batch - 1) / eff_batch;
             const int32_t total_b_tiles = kSteps * n_batches;
 
             TBuf<TPosition::A1> a_stage;
@@ -5764,11 +5766,11 @@ __aicore__ inline void RunTargetHeadResolve(
             TBuf<TPosition::A2> a_op;
             TBuf<TPosition::B2> b_op;
             TBuf<TPosition::CO1> c_acc;
-            pipe.InitBuffer(a_stage, 16 * kHidden * sizeof(bfloat16_t));
-            pipe.InitBuffer(b_stage, 2 * kBatch * kBChunk * sizeof(bfloat16_t));
-            pipe.InitBuffer(a_op, 2 * 16 * kInner * sizeof(bfloat16_t));
+            pipe.InitBuffer(a_stage, (dual_m ? 32 : 16) * kHidden * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_stage, 2 * eff_batch * kBChunk * sizeof(bfloat16_t));
+            pipe.InitBuffer(a_op, 2 * (dual_m ? 32 : 16) * kInner * sizeof(bfloat16_t));
             pipe.InitBuffer(b_op, 2 * kBChunk * sizeof(bfloat16_t));
-            pipe.InitBuffer(c_acc, my_n32 * 16 * kNSub * sizeof(float));
+            pipe.InitBuffer(c_acc, my_n32 * (dual_m ? 32 : 16) * kNSub * sizeof(float));
 
             auto a_l1 = a_stage.Get<bfloat16_t>();
             auto b_l1 = b_stage.Get<bfloat16_t>();
@@ -5797,12 +5799,17 @@ __aicore__ inline void RunTargetHeadResolve(
             load_b.srcStride = 1;
             load_b.ifTranspose = false;
 
-            for (int32_t r0 = 0; r0 < eff; r0 += 16) {
-                const int32_t r_valid = (eff - r0 < 16) ? (eff - r0) : 16;
+            const int32_t r_step = dual_m ? 32 : 16;
+            const int32_t a_half_l1 = 16 * kHidden;
+            const int32_t a_slot_l0 = (dual_m ? 32 : 16) * kInner;
+            const int32_t c_half_l0 = my_n32 * 16 * kNSub;
+            for (int32_t r0 = 0; r0 < eff; r0 += r_step) {
+                const int32_t r_valid0 = (eff - r0 < 16) ? (eff - r0) : 16;
+                const int32_t r_valid1 = dual_m ? (eff - r0 - 16) : 0;
                 for (int32_t c = 0; c < 6; ++c) {
                     Nd2NzParams copy_a{};
                     copy_a.ndNum = 1;
-                    copy_a.nValue = r_valid;
+                    copy_a.nValue = r_valid0;
                     copy_a.dValue = 1024;
                     copy_a.srcDValue = kHidden;
                     copy_a.dstNzC0Stride = 16;
@@ -5811,6 +5818,13 @@ __aicore__ inline void RunTargetHeadResolve(
                         a_l1[c * 16384],
                         a_gm[static_cast<int64_t>(r0) * kHidden + c * 1024],
                         copy_a);
+                    if (dual_m) {
+                        copy_a.nValue = r_valid1;
+                        DataCopy(
+                            a_l1[a_half_l1 + c * 16384],
+                            a_gm[static_cast<int64_t>(r0 + 16) * kHidden + c * 1024],
+                            copy_a);
+                    }
                 }
                 SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
                 WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID2);
@@ -5820,7 +5834,7 @@ __aicore__ inline void RunTargetHeadResolve(
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID5);
                 SetFlag<HardEvent::M_MTE1>(EVENT_ID6);
 
-                const int32_t first_cnt = (my_n32 < kBatch) ? my_n32 : kBatch;
+                const int32_t first_cnt = (my_n32 < eff_batch) ? my_n32 : eff_batch;
                 DataCopy(b_l1[0], b_gm[0], first_cnt * kBChunk);
                 SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
 
@@ -5830,21 +5844,27 @@ __aicore__ inline void RunTargetHeadResolve(
                     const int32_t ai = kc & 1;
                     const event_t a_ev = ai ? EVENT_ID6 : EVENT_ID5;
                     WaitFlag<HardEvent::M_MTE1>(a_ev);
-                    LoadData(a_l0[ai * 16 * kInner], a_l1[kc * 16 * kInner], load_a);
+                    LoadData(a_l0[ai * a_slot_l0], a_l1[kc * 16 * kInner], load_a);
+                    if (dual_m) {
+                        LoadData(
+                            a_l0[ai * a_slot_l0 + 16 * kInner],
+                            a_l1[a_half_l1 + kc * 16 * kInner],
+                            load_a);
+                    }
                     SetFlag<HardEvent::MTE1_M>(a_ev);
 
                     for (int32_t nb_idx = 0; nb_idx < n_batches; ++nb_idx) {
-                        const int32_t nt0 = nb_idx * kBatch;
+                        const int32_t nt0 = nb_idx * eff_batch;
                         const int32_t cnt =
-                            (my_n32 - nt0 < kBatch) ? (my_n32 - nt0) : kBatch;
+                            (my_n32 - nt0 < eff_batch) ? (my_n32 - nt0) : eff_batch;
                         const int32_t bi = b_iter & 1;
                         const event_t b_ev = bi ? EVENT_ID1 : EVENT_ID0;
                         if (b_iter + 1 < total_b_tiles) {
                             const bool same_kc = (nb_idx + 1 < n_batches);
                             const int32_t nxt_kc = same_kc ? kc : (kc + 1);
-                            const int32_t nxt_nt0 = same_kc ? ((nb_idx + 1) * kBatch) : 0;
+                            const int32_t nxt_nt0 = same_kc ? ((nb_idx + 1) * eff_batch) : 0;
                             const int32_t nxt_cnt =
-                                (my_n32 - nxt_nt0 < kBatch) ? (my_n32 - nxt_nt0) : kBatch;
+                                (my_n32 - nxt_nt0 < eff_batch) ? (my_n32 - nxt_nt0) : eff_batch;
                             const int32_t nbi = (b_iter + 1) & 1;
                             const event_t nb_ev = nbi ? EVENT_ID1 : EVENT_ID0;
                             if (b_iter + 1 >= 2) {
@@ -5853,7 +5873,7 @@ __aicore__ inline void RunTargetHeadResolve(
                             const int64_t nxt_off =
                                 (static_cast<int64_t>(nxt_kc) * my_n32 + nxt_nt0) * kBChunk;
                             DataCopy(
-                                b_l1[nbi * kBatch * kBChunk],
+                                b_l1[nbi * eff_batch * kBChunk],
                                 b_gm[nxt_off],
                                 nxt_cnt * kBChunk);
                             SetFlag<HardEvent::MTE2_MTE1>(nb_ev);
@@ -5867,7 +5887,7 @@ __aicore__ inline void RunTargetHeadResolve(
                             WaitFlag<HardEvent::M_MTE1>(lb_ev);
                             LoadData(
                                 b_l0[lbi * kBChunk],
-                                b_l1[(bi * kBatch + j) * kBChunk],
+                                b_l1[(bi * eff_batch + j) * kBChunk],
                                 load_b);
                             if (j == cnt - 1 && b_iter + 2 < total_b_tiles) {
                                 SetFlag<HardEvent::MTE1_MTE2>(b_ev);
@@ -5885,9 +5905,16 @@ __aicore__ inline void RunTargetHeadResolve(
                             mad.cmatrixSource = false;
                             Mmad(
                                 c_l0[nt * 16 * kNSub],
-                                a_l0[ai * 16 * kInner],
+                                a_l0[ai * a_slot_l0],
                                 b_l0[lbi * kBChunk],
                                 mad);
+                            if (dual_m) {
+                                Mmad(
+                                    c_l0[c_half_l0 + nt * 16 * kNSub],
+                                    a_l0[ai * a_slot_l0 + 16 * kInner],
+                                    b_l0[lbi * kBChunk],
+                                    mad);
+                            }
                             if (nb_idx == n_batches - 1 && j == cnt - 1) {
                                 PipeBarrier<PIPE_M>();
                             }
@@ -5911,7 +5938,7 @@ __aicore__ inline void RunTargetHeadResolve(
                     const int32_t n32_cnt = (my_n32 - nb < 8) ? (my_n32 - nb) : 8;
                     FixpipeParamsV220 fix{};
                     fix.nSize = n32_cnt * 32;
-                    fix.mSize = r_valid;
+                    fix.mSize = r_valid0;
                     fix.srcStride = 16;
                     fix.dstStride = n_pad;
                     fix.ndNum = 1;
@@ -5920,6 +5947,13 @@ __aicore__ inline void RunTargetHeadResolve(
                         c_gm[static_cast<int64_t>(r0) * n_pad + (n32_start + nb) * 32],
                         c_l0[nb * 16 * kNSub],
                         fix);
+                    if (dual_m) {
+                        fix.mSize = r_valid1;
+                        Fixpipe<float, float, CFG_ROW_MAJOR>(
+                            c_gm[static_cast<int64_t>(r0 + 16) * n_pad + (n32_start + nb) * 32],
+                            c_l0[c_half_l0 + nb * 16 * kNSub],
+                            fix);
+                    }
                 }
                 SetFlag<HardEvent::FIX_M>(EVENT_ID0);
                 WaitFlag<HardEvent::FIX_M>(EVENT_ID0);

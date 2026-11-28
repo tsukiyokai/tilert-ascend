@@ -34,7 +34,8 @@ inline bool ValidCommunication(const Config& config, const Addresses& addresses,
     const auto rows = config.indexed.attention.rows;
     if (communication.ranks < 2 || communication.ranks > 16 ||
         communication.rank < 0 || communication.rank >= communication.ranks ||
-        communication.capacity < rows || communication.capacity > 32 ||
+        communication.capacity < rows ||
+        communication.capacity > whole_layer_tree::kCommunicationMaximumRows ||
         communication.window == 0 || communication.window % 64 != 0 ||
         communication.attention_sum == 0 || communication.output == 0 ||
         communication.attention_sum == communication.output ||

@@ -104,7 +104,7 @@ __aicore__ inline __gm__ int32_t* Red2AgReady(
 __aicore__ inline constexpr bool IsTp16Red2Rs384(int32_t ranks, int64_t rows, bool quad4)
 {
 #if defined(K112808_PULL_RED2) && defined(K113000_WAVE16_RED2) && defined(K11220_SH_ROW_1D)
-    return (ranks == 16) && quad4 && (rows >= 1) && (rows <= 16);
+    return (ranks == 16) && quad4 && (rows >= 1) && (rows <= 32);
 #else
     (void)ranks;
     (void)rows;

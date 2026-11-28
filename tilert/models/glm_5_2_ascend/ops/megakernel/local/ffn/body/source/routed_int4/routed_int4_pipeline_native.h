@@ -215,7 +215,12 @@ struct Stages {
                         source.SetGlobalBuffer(Payload<int32_t>(input.down_offset), cap * 6144);
                         weight_scale.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input.down_scale), 6144);
                         token_scale.SetGlobalBuffer(Payload<float>(input.scale_offset), cap * 8);
-                        auto out_bf16 = ws.other.template ReinterpretCast<bfloat16_t>();
+                        auto out_bf16_0 = ws.other.template ReinterpretCast<bfloat16_t>();
+#if defined(K11220_FAST_TOK_OUT) || defined(K11220_FAST_ACT_P3)
+                        auto out_bf16_1 = ws.corr_cache.template ReinterpretCast<bfloat16_t>();
+#else
+                        auto out_bf16_1 = out_bf16_0[1536];
+#endif
                         mla_tail::device::Fence<HardEvent::V_MTE2>();
                         mla_tail::device::Fence<HardEvent::MTE3_V>();
                         DataCopy(ws.scale, weight_scale[col], 768);
@@ -233,8 +238,8 @@ struct Stages {
                             PipeBarrier<PIPE_V>();
                             Mul(ws.value, ws.value, ws.work, 768);
                             PipeBarrier<PIPE_V>();
-                            Cast(out_bf16[rr * 384], ws.value[0], RoundMode::CAST_RINT, 384);
-                            Cast(out_bf16[1152 + rr * 384], ws.value[384], RoundMode::CAST_RINT, 384);
+                            Cast(out_bf16_0[rr * 384], ws.value[0], RoundMode::CAST_RINT, 384);
+                            Cast(out_bf16_1[rr * 384], ws.value[384], RoundMode::CAST_RINT, 384);
                             if (rr + 1 < b_cnt) {
                                 mla_tail::device::Fence<HardEvent::V_MTE2>();
                             }
@@ -245,19 +250,16 @@ struct Stages {
                             static_cast<int32_t>(d_pair * 2U + (g & 1U)),
                             static_cast<int32_t>(d_pair * 2U + ((g & 1U) ^ 1U)),
                         };
-                        const int64_t ub_offs[2] = {
-                            ((g & 1U) == 0U) ? 0 : 1152,
-                            ((g & 1U) == 0U) ? 1152 : 0,
-                        };
                         for (int32_t k = 0; k < 2; ++k) {
                             const int32_t dst_r = peers[k];
+                            const bool use_first = (((g & 1U) == 0U) ? (k == 0) : (k == 1));
                             __gm__ bfloat16_t* dst_ptr = (dst_r == comm_rank)
                                 ? (shmem_dst_base + r_beg * 384)
                                 : reinterpret_cast<__gm__ bfloat16_t*>(
                                       aclshmem_ptr(shmem_dst_base + r_beg * 384, dst_r));
                             GlobalTensor<bfloat16_t> dst_gm;
                             dst_gm.SetGlobalBuffer(dst_ptr, elems);
-                            DataCopy(dst_gm, out_bf16[ub_offs[k]], elems);
+                            DataCopy(dst_gm, use_first ? out_bf16_0 : out_bf16_1, elems);
                         }
                     }
                 }

@@ -302,7 +302,8 @@ extern "C" int layer_tp_tree_initialize(int device, int rank, int ranks,
 extern "C" int layer_tp_tree_window_create(int64_t capacity, uint64_t* handle)
 {
     return Guard([&] {
-        Check(handle != nullptr && capacity >= 1 && capacity <= 32 &&
+        Check(handle != nullptr && capacity >= 1 &&
+              capacity <= whole_layer_tree::kCommunicationMaximumRows &&
               world_device >= 0, "Initialize TP SHMEM before creating a window");
         *handle = 0;
         const c10::OptionalDeviceGuard guard(
