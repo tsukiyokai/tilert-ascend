@@ -686,6 +686,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                     runner.prepared_chain = None
                     runner._arena_pool.clear()
                     gc.collect()
+                    torch.npu.empty_cache()
                     if case_changed:
                         new_case = Path(req_case_dir)
                         new_main_pf = new_case / "main-prefix/rank-0.pt"

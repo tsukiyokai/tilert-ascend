@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent / "megakernel"
@@ -809,21 +810,42 @@ def build_chain(
     so_path = out / "chain.so"
     manifest_path = out / "chain.manifest.json"
     eff_source_sha = effective_source_digest(defs)
-    if not force and so_path.is_file() and manifest_path.is_file():
+    cache_tag = hashlib.sha256(
+        json.dumps(
+            [ver, bool(union_sfa), bool(enable_kernel_prof), defs, eff_source_sha]
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    cache_so = out / f".cache_chain_{cache_tag}.so"
+    cache_manifest = out / f".cache_chain_{cache_tag}.manifest.json"
+
+    def _manifest_matches(path_m: Path, path_s: Path) -> bool:
+        if not (path_s.is_file() and path_m.is_file()):
+            return False
         try:
-            cached = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cached = json.loads(path_m.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            cached = None
-        if (
+            return False
+        return (
             isinstance(cached, dict)
             and cached.get("ver") == ver
             and bool(cached.get("union_sfa")) == bool(union_sfa)
             and bool(cached.get("enable_kernel_prof", False)) == bool(enable_kernel_prof)
             and cached.get("flags") == defs
             and cached.get("effective_source_sha256") == eff_source_sha
-            and cached.get("sha256") == hashlib.sha256(so_path.read_bytes()).hexdigest()
-        ):
-            return so_path, manifest_path
+            and cached.get("sha256") == hashlib.sha256(path_s.read_bytes()).hexdigest()
+        )
+
+    use_cache = os.environ.get("TILERT_CHAIN_CACHE", "0") == "1"
+    if not force and _manifest_matches(manifest_path, so_path):
+        return so_path, manifest_path
+    if not force and use_cache and _manifest_matches(cache_manifest, cache_so):
+        tmp_so = so_path.with_name(f".{so_path.name}.{os.getpid()}.tmp")
+        shutil.copy2(cache_so, tmp_so)
+        os.replace(tmp_so, so_path)
+        tmp_m = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
+        shutil.copy2(cache_manifest, tmp_m)
+        os.replace(tmp_m, manifest_path)
+        return so_path, manifest_path
 
     inc = [
         "-I", str(ROOT / "local/ffn/body/source/routed_int4"),
@@ -902,6 +924,13 @@ def build_chain(
     tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
     tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp_manifest, manifest_path)
+    if use_cache:
+        tmp_cso = cache_so.with_name(f".{cache_so.name}.{os.getpid()}.tmp")
+        shutil.copy2(so_path, tmp_cso)
+        os.replace(tmp_cso, cache_so)
+        tmp_cm = cache_manifest.with_name(f".{cache_manifest.name}.{os.getpid()}.tmp")
+        shutil.copy2(manifest_path, tmp_cm)
+        os.replace(tmp_cm, cache_manifest)
     return so_path, manifest_path
 
 
