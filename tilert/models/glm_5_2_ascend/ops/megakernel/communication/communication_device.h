@@ -909,6 +909,7 @@ __aicore__ inline uint32_t AssignExpertOwnersFast16(
     uint8_t* act_ge,
     uint8_t* act_own)
 {
+    (void)mirror_rank_u64;
     uint64_t* cnt_u64 = reinterpret_cast<uint64_t*>(exp_cnt);
     for (uint32_t w = 0U; w < 32U; ++w) {
         cnt_u64[w] = 0ULL;
@@ -966,37 +967,45 @@ __aicore__ inline uint32_t AssignExpertOwnersFast16(
     if (n_act == 0U) {
         return 0U;
     }
-    const uint8_t* mr_u8 = reinterpret_cast<const uint8_t*>(mirror_rank_u64);
     uint8_t act_hr[128];
     uint8_t act_mr[128];
     uint8_t act_c[128];
     uint8_t act_b[128];
     uint8_t act_dm[128];
+    uint32_t max_b = 1U;
     for (uint32_t idx = 0U; idx < n_act; ++idx) {
         const uint32_t ge = act_ge[idx];
         const uint32_t c = exp_cnt[ge];
         const uint32_t hr = ge >> 4U;
-        const uint32_t mr = mr_u8[ge];
+        const uint32_t le = ge & 15U;
+        const uint32_t mr = (hr + 1U + ((le == 15U) ? 0U : le)) & 15U;
         act_own[idx] = static_cast<uint8_t>(hr);
         act_hr[idx] = static_cast<uint8_t>(hr);
         act_mr[idx] = static_cast<uint8_t>(mr);
         act_c[idx] = static_cast<uint8_t>(c);
 #ifdef K11220_MULTI_M32
-        act_b[idx] = static_cast<uint8_t>((c + 31U) >> 5U);
+        const uint32_t b = (c + 31U) >> 5U;
+        act_b[idx] = static_cast<uint8_t>(b);
         act_dm[idx] = static_cast<uint8_t>(8U * ((c - 1U) >> 3U));
 #elif defined(K11220_MULTI_M16)
-        act_b[idx] = static_cast<uint8_t>((c + 15U) >> 4U);
+        const uint32_t b = (c + 15U) >> 4U;
+        act_b[idx] = static_cast<uint8_t>(b);
         act_dm[idx] = static_cast<uint8_t>(16U * ((c + 7U) >> 4U));
 #else
-        act_b[idx] = static_cast<uint8_t>((c + 7U) >> 3U);
+        const uint32_t b = (c + 7U) >> 3U;
+        act_b[idx] = static_cast<uint8_t>(b);
         act_dm[idx] = 0U;
 #endif
+        if (b > max_b) {
+            max_b = b;
+        }
     }
     uint32_t r_cost[16];
     for (uint32_t r = 0U; r < 16U; ++r) {
         r_cost[r] = RankWaveCost(r_blk[r], r_extra[r]);
     }
-    for (uint32_t pass = 0U; pass < 3U; ++pass) {
+    const uint32_t first_pass = (max_b > 1U) ? 0U : 1U;
+    for (uint32_t pass = first_pass; pass < 3U; ++pass) {
         bool moved = false;
         for (uint32_t idx = 0U; idx < n_act; ++idx) {
             const uint32_t b = act_b[idx];

@@ -8,9 +8,21 @@ namespace routed_int4 {
 
 struct NoTrace {
     int64_t ticks[7];
-    __aicore__ inline void Begin(int stage) { ticks[stage] = AscendC::GetSystemCycle(); }
+    __aicore__ inline void Begin(int stage) {
+#ifdef ENABLE_KERNEL_PROF
+        ticks[stage] = AscendC::GetSystemCycle();
+#else
+        (void)stage;
+#endif
+    }
     __aicore__ inline void Barrier(int) { AscendC::SyncAll<false>(); }
-    __aicore__ inline void FinishFinal(int stage) { ticks[stage] = AscendC::GetSystemCycle(); }
+    __aicore__ inline void FinishFinal(int stage) {
+#ifdef ENABLE_KERNEL_PROF
+        ticks[stage] = AscendC::GetSystemCycle();
+#else
+        (void)stage;
+#endif
+    }
     __aicore__ inline void Store(__gm__ int64_t* dst, int64_t, int64_t) {
         if ASCEND_IS_AIV {
             if (AscendC::GetBlockIdx() == 0 && dst != nullptr) {

@@ -3200,7 +3200,9 @@ def build_draft_l78_k110419(
         if isinstance(loaded, dict) and isinstance(loaded.get("variants"), dict):
             prev_variants = loaded["variants"]
 
+    use_cache = os.environ.get("TILERT_CHAIN_CACHE", "0") == "1"
     missing_or_stale: list[int] = []
+    restored_from_cache: dict[int, tuple[str, str]] = {}
     for k_val in target_ks:
         ver, _ = L78_VARIANT_SPECS[k_val]
         so_p = out / f"chain_K{ver}.so"
@@ -3213,26 +3215,48 @@ def build_draft_l78_k110419(
             and entry.get("variant_digest") == expected_vdig
             and entry.get("so_sha256") == _file_sha256(so_p)
         )
-        if not hit:
-            missing_or_stale.append(k_val)
+        if hit:
+            continue
+        if use_cache:
+            tag = expected_vdig[:16]
+            c_so = out / f".cache_l78_K{ver}_{tag}.so"
+            c_m = out / f".cache_l78_K{ver}_{tag}.manifest.json"
+            if c_so.is_file() and c_m.is_file():
+                try:
+                    ce = json.loads(c_m.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    ce = None
+                if (
+                    isinstance(ce, dict)
+                    and ce.get("k_sfa") == k_val
+                    and ce.get("variant_digest") == expected_vdig
+                    and ce.get("so_sha256") == _file_sha256(c_so)
+                ):
+                    tmp_so = so_p.with_name(f".{so_p.name}.{os.getpid()}.tmp")
+                    shutil.copy2(c_so, tmp_so)
+                    os.replace(tmp_so, so_p)
+                    restored_from_cache[k_val] = (expected_vdig, str(ce["so_sha256"]))
+                    continue
+        missing_or_stale.append(k_val)
 
-    if not missing_or_stale:
+    if not missing_or_stale and not restored_from_cache:
         return so_1024, so_512
 
-    out.mkdir(parents=True, exist_ok=True)
-    for sub in ("local", "source", "vendor", "communication"):
-        dst_sub = out / sub
-        if dst_sub.exists():
-            shutil.rmtree(dst_sub)
-        shutil.copytree(src / sub, dst_sub)
+    if missing_or_stale:
+        out.mkdir(parents=True, exist_ok=True)
+        for sub in ("local", "source", "vendor", "communication"):
+            dst_sub = out / sub
+            if dst_sub.exists():
+                shutil.rmtree(dst_sub)
+            shutil.copytree(src / sub, dst_sub)
 
-    _patch_l78_copied_sources(out)
-    build_sh = _render_l78_build_script(
-        out, _cann_root(), _site_root(), tuple(missing_or_stale), ws
-    )
-    sh_path = out / "build_p2.sh"
-    sh_path.write_text(build_sh, encoding="utf-8")
-    subprocess.run(["bash", str(sh_path)], check=True)
+        _patch_l78_copied_sources(out)
+        build_sh = _render_l78_build_script(
+            out, _cann_root(), _site_root(), tuple(missing_or_stale), ws
+        )
+        sh_path = out / "build_p2.sh"
+        sh_path.write_text(build_sh, encoding="utf-8")
+        subprocess.run(["bash", str(sh_path)], check=True)
 
     next_variants: dict[str, dict[str, object]] = {}
     for k_val, (ver, _) in L78_VARIANT_SPECS.items():
@@ -3241,10 +3265,29 @@ def build_draft_l78_k110419(
             continue
         expected_vdig = _l78_variant_digest(src, ver, k_val, ws)
         if k_val in missing_or_stale:
-            next_variants[str(ver)] = {
+            so_sha = _file_sha256(so_p)
+            v_entry: dict[str, object] = {
                 "k_sfa": k_val,
                 "variant_digest": expected_vdig,
-                "so_sha256": _file_sha256(so_p),
+                "so_sha256": so_sha,
+            }
+            next_variants[str(ver)] = v_entry
+            if use_cache:
+                tag = expected_vdig[:16]
+                c_so = out / f".cache_l78_K{ver}_{tag}.so"
+                c_m = out / f".cache_l78_K{ver}_{tag}.manifest.json"
+                tmp_cso = c_so.with_name(f".{c_so.name}.{os.getpid()}.tmp")
+                shutil.copy2(so_p, tmp_cso)
+                os.replace(tmp_cso, c_so)
+                tmp_cm = c_m.with_name(f".{c_m.name}.{os.getpid()}.tmp")
+                tmp_cm.write_text(json.dumps(v_entry, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_cm, c_m)
+        elif k_val in restored_from_cache:
+            r_dig, r_sha = restored_from_cache[k_val]
+            next_variants[str(ver)] = {
+                "k_sfa": k_val,
+                "variant_digest": r_dig,
+                "so_sha256": r_sha,
             }
         else:
             prev_entry = prev_variants.get(str(ver))

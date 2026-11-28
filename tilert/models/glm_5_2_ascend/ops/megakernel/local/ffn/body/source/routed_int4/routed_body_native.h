@@ -1010,6 +1010,12 @@ struct DirectW4A8Runner16 {
         } else {
             const int32_t first_n = ChooseStep(static_cast<int32_t>(tile_columns));
             cur_bi = IssueBMte2(b_gm, 0, first_n, 0);
+#ifdef K112612_DOWN_PIPE2
+            if constexpr (kInner == 2048 && kKChunks == 2) {
+                pre_kc1_bi = IssueBMte2(b_gm, 0, first_n, 1);
+                pre_kc1 = true;
+            }
+#endif
         }
         (void)pre_kc1;
         (void)pre_kc1_bi;
@@ -2061,9 +2067,9 @@ __aicore__ inline void Forward(
             if constexpr (whole_layer_tree::kDefaultWorldSize == 16) {
                 mm_gm.SetGlobalBuffer(
                     reinterpret_cast<__gm__ uint32_t*>(
-                        const_cast<__gm__ whole_layer_tree::LayerMirrorMeta*>(mmeta)),
-                    136);
-                DataCopy(held.other.ReinterpretCast<uint32_t>(), mm_gm, 136);
+                        const_cast<__gm__ uint64_t*>(mmeta->mirror_weights)),
+                    16);
+                DataCopy(held.other.ReinterpretCast<uint32_t>(), mm_gm, 16);
             } else {
 #ifdef K11220_FAST_P1_V3
                 mm_gm.SetGlobalBuffer(
@@ -2150,13 +2156,24 @@ __aicore__ inline void Forward(
 #elif defined(K11220_FAST_MIRROR_V4) && defined(TESTS_GLM52_COMMUNICATION_TREE_COMMUNICATION_DEVICE_H)
         if (has_mirror) {
             auto mm_u64 = held.other.ReinterpretCast<uint64_t>();
-            for (uint32_t k = 0U; k < 6U; ++k) {
-                mw_s[k] = mm_u64.GetValue(8U + k);
+            uint64_t my_ge_pack = 0ULL;
+            uint64_t hdr = 0ULL;
+            uint32_t num_cands = 0U;
+            uint32_t my_mslots = 0U;
+            if constexpr (whole_layer_tree::kDefaultWorldSize == 16) {
+                for (uint32_t k = 0U; k < 6U; ++k) {
+                    mw_s[k] = mm_u64.GetValue(k);
+                }
+            } else {
+                for (uint32_t k = 0U; k < 6U; ++k) {
+                    mw_s[k] = mm_u64.GetValue(8U + k);
+                }
+                my_ge_pack = mm_u64.GetValue(14U);
+                hdr = mm_u64.GetValue(15U);
+                num_cands = static_cast<uint32_t>(hdr & 0xFFULL);
+                my_mslots = static_cast<uint32_t>((hdr >> 8ULL) & 0xFFULL);
             }
-            const uint64_t my_ge_pack = mm_u64.GetValue(14U);
-            const uint64_t hdr = mm_u64.GetValue(15U);
-            const uint32_t num_cands = static_cast<uint32_t>(hdr & 0xFFULL);
-            const uint32_t my_mslots = static_cast<uint32_t>((hdr >> 8ULL) & 0xFFULL);
+            (void)num_cands;
             uint64_t cnt_u64_buf[32];
             uint8_t* exp_cnt = reinterpret_cast<uint8_t*>(cnt_u64_buf);
             uint64_t my_ge_pack_hi = 0ULL;
@@ -2164,13 +2181,8 @@ __aicore__ inline void Forward(
             uint8_t act_own[128];
             uint32_t n_act = 0U;
             if constexpr (whole_layer_tree::kDefaultWorldSize == 16) {
-                my_ge_pack_hi = mm_u64.GetValue(32U);
-                uint64_t mr_u64[32];
-                for (uint32_t w = 0U; w < 32U; ++w) {
-                    mr_u64[w] = mm_u64.GetValue(33U + w);
-                }
                 n_act = whole_layer_tree::AssignExpertOwnersFast16(
-                    raw_r, static_cast<int32_t>(routes), mr_u64, exp_cnt, act_ge, act_own);
+                    raw_r, static_cast<int32_t>(routes), nullptr, exp_cnt, act_ge, act_own);
             } else {
 #ifdef K112600_MIRROR_64
                 uint64_t cand_ge_u64[8] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
@@ -2264,13 +2276,24 @@ __aicore__ inline void Forward(
                 if (home == u_rank && own != u_rank) {
                     my_home_active &= ~(1U << (ge & static_cast<uint32_t>(kLocalExperts - 1)));
                 } else if (own == u_rank && home != u_rank) {
-                    for (uint32_t ms = 0U; ms < my_mslots; ++ms) {
-                        const uint64_t gp = (ms < 8U) ? my_ge_pack : my_ge_pack_hi;
-                        if (((gp >> ((ms & 7U) * 8U)) & 0xFFULL) == ge) {
-                            mir_ge[n_mir] = static_cast<uint8_t>(ge);
-                            mir_lslot[n_mir] = static_cast<uint8_t>(static_cast<uint32_t>(kLocalExperts) + ms);
-                            ++n_mir;
-                            break;
+                    if constexpr (whole_layer_tree::kDefaultWorldSize == 16) {
+                        const uint32_t le = ge & 15U;
+                        const uint32_t prev_r = (u_rank + 15U) & 15U;
+                        const uint32_t ms = home - static_cast<uint32_t>(home > u_rank)
+                            + static_cast<uint32_t>(home > prev_r)
+                            + static_cast<uint32_t>(home == prev_r && le == 15U);
+                        mir_ge[n_mir] = static_cast<uint8_t>(ge);
+                        mir_lslot[n_mir] = static_cast<uint8_t>(static_cast<uint32_t>(kLocalExperts) + ms);
+                        ++n_mir;
+                    } else {
+                        for (uint32_t ms = 0U; ms < my_mslots; ++ms) {
+                            const uint64_t gp = (ms < 8U) ? my_ge_pack : my_ge_pack_hi;
+                            if (((gp >> ((ms & 7U) * 8U)) & 0xFFULL) == ge) {
+                                mir_ge[n_mir] = static_cast<uint8_t>(ge);
+                                mir_lslot[n_mir] = static_cast<uint8_t>(static_cast<uint32_t>(kLocalExperts) + ms);
+                                ++n_mir;
+                                break;
+                            }
                         }
                     }
                 }
