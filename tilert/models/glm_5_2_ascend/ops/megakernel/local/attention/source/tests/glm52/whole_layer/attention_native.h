@@ -199,6 +199,9 @@ __aicore__ inline void PrologPhase(
         MlaProlog::ACTUAL_SEQ_MODE::DISABLED, false, 2, true>;
 #endif
     MlaProlog::MlaPrologVecS1CubS2<PrologType> prolog(&pipe, nullptr, &tiling);
+#ifdef K113202_PROLOG_IDX_OVERLAP
+    prolog.SetOverlapIdx(skip_end_sync);
+#endif
     prolog.Init(args.token_x, args.weight_dq, args.weight_uq_qr,
         args.weight_uk, args.weight_dkv_kr, args.gamma_cq, args.gamma_ckv,
         args.sin, args.cos, args.slots, args.kv_cache, args.rope_cache,

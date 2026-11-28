@@ -736,7 +736,9 @@ __aicore__ inline void SFAVectorService<SFAT>::SetBmm2FirstSInnerBias(const RunI
     WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
     LocalTensor<int32_t> tmpTensor = outputBuff1.Get<int32_t>();
 #ifdef K112130_SPLIT_HEADS_4_4
-    if (sfaVecSplitInfo.vecDealM == 4U && sfaVecSplitInfo.nBufferDealM == 8U && sfaVecConstInfo.headDim == 512U) {
+    if (sfaVecSplitInfo.vecDealM == 4U &&
+        (sfaVecSplitInfo.nBufferDealM == 8U || sfaVecSplitInfo.nBufferDealM == 4U) &&
+        sfaVecConstInfo.headDim == 512U) {
         const uint32_t initRows = (sfaVecSplitInfo.vecStartM == 0U) ? 4U : 12U;
         Duplicate(tmpTensor, static_cast<int32_t>(394264576), initRows * sfaVecConstInfo.headDim);
         SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
@@ -781,7 +783,8 @@ __aicore__ inline void SFAVectorService<SFAT>::ProcessAmlaNupdate(const RunInfo&
     constexpr uint32_t ONE_BLOCK_SIZE = 32U;
 
 #ifdef K112130_SPLIT_HEADS_4_4
-    uint32_t subMSize = (sfaVecSplitInfo.vecDealM == 4U && sfaVecSplitInfo.nBufferDealM == 8U &&
+    uint32_t subMSize = (sfaVecSplitInfo.vecDealM == 4U &&
+                         (sfaVecSplitInfo.nBufferDealM == 8U || sfaVecSplitInfo.nBufferDealM == 4U) &&
                          sfaVecConstInfo.headDim == 512U)
                             ? 4U
                             : SFAAlign(sfaVecSplitInfo.vecDealM, 16U);

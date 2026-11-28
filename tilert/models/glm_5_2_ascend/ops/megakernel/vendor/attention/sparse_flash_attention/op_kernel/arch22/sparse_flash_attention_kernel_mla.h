@@ -834,6 +834,11 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
     GetPreNextTokensLeftUp();
     uint32_t M = sfaKernelLoopInfo.actS1Size;
     bool useHelperOffload = false;
+#if defined(DRAFT_SFA_TOPK) && (DRAFT_SFA_TOPK == 1024)
+    bool useHelperOffload1024 = false;
+#else
+    constexpr bool useHelperOffload1024 = false;
+#endif
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && SFAT::hasRope) {
         bool isSimple = (sfaKernelConstInfo.batchSize == 1U && sfaKernelConstInfo.kvHeadNum == 1U &&
                          sfaKernelConstInfo.mBaseSize == sfaKernelConstInfo.gSize && sfaKernelConstInfo.s2Start == 0U &&
@@ -841,6 +846,12 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
         useHelperOffload = isSimple && (usedCoreNum == 24U && (M <= 18U || (M >= 25U && M <= 32U)) && M > 0U &&
                                         sfaKernelLoopInfo.curActualSeqLenOri >= sfaKernelConstInfo.s2BaseSize * 4U &&
                                         sfaKernelConstInfo.sparseBlockCount * sfaKernelConstInfo.sparseBlockSize >= sfaKernelConstInfo.s2BaseSize * 4U);
+#if defined(DRAFT_SFA_TOPK) && (DRAFT_SFA_TOPK == 1024)
+        useHelperOffload1024 = (!useHelperOffload) && isSimple &&
+                               (usedCoreNum == 24U && M > 0U && M <= 12U &&
+                                sfaKernelLoopInfo.curActualSeqLenOri >= sfaKernelConstInfo.s2BaseSize * 2U &&
+                                sfaKernelConstInfo.sparseBlockCount * sfaKernelConstInfo.sparseBlockSize == sfaKernelConstInfo.s2BaseSize * 2U);
+#endif
     }
     if ASCEND_IS_AIC {
         CrossCoreSetFlag<ConstInfo::SFA_SYNC_MODE2, PIPE_FIX>(sfaKernelConstInfo.syncC2V1);
@@ -854,14 +865,16 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
     uint32_t helperStartCore = (M >= 25U) ? 16U : M;
     uint32_t skipMask = 0U;
     uint32_t syncMask = 0U;
-    if (useHelperOffload) {
+    if (useHelperOffload || useHelperOffload1024) {
         if (aiCoreIdx >= helperStartCore) {
             uint32_t numSlots = 0U;
             uint32_t nOffload = (M <= 8U) ? 3U : ((M <= 14U) ? 2U : 1U);
             uint32_t firstS2 = 4U - nOffload;
             uint32_t totalTasks = nOffload * M;
             uint32_t H = 24U - M;
-            if (M >= 25U) {
+            if (useHelperOffload1024) {
+                numSlots = (aiCoreIdx < 2U * M) ? 1U : 0U;
+            } else if (M >= 25U) {
                 numSlots = 6U;
 #ifdef K112516_SFA_V2
             } else if (M == 16U) {
@@ -875,7 +888,7 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
                 numSlots = (k + 2U * H < totalTasks) ? 3U : ((k + H < totalTasks) ? 2U : ((k < totalTasks) ? 1U : 0U));
             }
             for (uint32_t slot = 0U; slot < numSlots; slot++) {
-                if (M >= 25U && slot == 4U) {
+                if (!useHelperOffload1024 && M >= 25U && slot == 4U) {
                     if ASCEND_IS_AIV {
                         for (uint32_t w = 0U; w < 4U; w++) {
                             CrossCoreWaitFlag(sfaKernelConstInfo.syncC1V1);
@@ -884,7 +897,7 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
                     }
                 }
 #ifdef K112516_SFA_V2
-                if (M == 16U && slot == 2U) {
+                if (!useHelperOffload1024 && M == 16U && slot == 2U) {
                     if ASCEND_IS_AIV {
                         for (uint32_t w = 0U; w < 2U; w++) {
                             CrossCoreWaitFlag(sfaKernelConstInfo.syncC1V1);
@@ -895,7 +908,15 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
 #endif
                 uint32_t c, qIdx, s2Idx, dstCore, hLoop, kvSlot;
                 uint32_t mm1Slot = 0U;
-                if (M >= 25U) {
+                if (useHelperOffload1024) {
+                    c = aiCoreIdx - M;
+                    s2Idx = 1U;
+                    qIdx = c;
+                    dstCore = c;
+                    hLoop = 1U;
+                    kvSlot = 4U * c + 1U;
+                    mm1Slot = 32U + c;
+                } else if (M >= 25U) {
                     uint32_t k = aiCoreIdx - 16U;
                     uint32_t isUpper = (slot < 4U) ? (slot >> 1U) : (slot - 4U);
                     s2Idx = (slot < 4U) ? (slot & 1U) : 3U;
@@ -998,15 +1019,18 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
             }
             if ASCEND_IS_AIV {
 #ifdef K112516_SFA_V2
-                uint32_t tailWaits = (M >= 25U || M == 16U) ? 2U : numSlots;
+                uint32_t tailWaits = (!useHelperOffload1024 && (M >= 25U || M == 16U)) ? 2U : numSlots;
 #else
-                uint32_t tailWaits = (M >= 25U) ? 2U : numSlots;
+                uint32_t tailWaits = (!useHelperOffload1024 && M >= 25U) ? 2U : numSlots;
 #endif
                 for (uint32_t w = 0U; w < tailWaits; w++) {
                     CrossCoreWaitFlag(sfaKernelConstInfo.syncC1V1);
                 }
                 AscendC::SyncAll<true>();
             }
+        } else if (useHelperOffload1024) {
+            skipMask = (1U << 1);
+            syncMask = (1U << 2);
         } else if (M >= 25U) {
             if (2U * aiCoreIdx + 1U < M) {
                 skipMask = (1U << 4) | (1U << 5) | (1U << 7);
@@ -1093,6 +1117,9 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::ProcessBalance()
                 AscendC::SyncAll<true>();
             }
         }
+        if (useHelperOffload1024 && aiCoreIdx < M && gloop <= 2U) {
+            AscendC::SyncAll<true>();
+        }
 #ifdef K112516_SFA_V2
         if (useHelperOffload && M == 16U && aiCoreIdx < 16U) {
             if (gloop <= 3U) {
@@ -1140,6 +1167,12 @@ __aicore__ inline void SparseFlashAttentionMla<SFAT>::PreloadPipeline(uint32_t l
             }
         } else {
             extraInfo0.useCoopKv = false;
+#if defined(DRAFT_SFA_TOPK) && (DRAFT_SFA_TOPK == 1024)
+            if (sfaKernelConstInfo.sparseBlockCount * sfaKernelConstInfo.sparseBlockSize ==
+                sfaKernelConstInfo.s2BaseSize * 2U) {
+                extraInfo0.coopMm1Slot = 32U + aiCoreIdx;
+            } else
+#endif
 #ifdef K112516_SFA_V2
             if (sfaKernelLoopInfo.actS1Size == 16U) {
                 extraInfo0.coopMm1Slot = (extraInfo0.s2Idx == 2U) ? (32U + aiCoreIdx) : (104U + aiCoreIdx);

@@ -825,6 +825,7 @@ def _run_worker(args: argparse.Namespace) -> int:
                     formals=formals,
                     max_steps=1023,
                     check_serial=serial_parity,
+                    stage_prof_json=req_args.get("stage_prof_json"),
                 )
                 last_trial = report["trials"][-1]
                 traces = report.get("round_traces") or []
@@ -1132,6 +1133,8 @@ def build_eval_cmd_args(args: argparse.Namespace, out_json: str) -> dict[str, An
         cmd_args["p_stop"] = float(args.p_stop)
     if getattr(args, "min_stop_step", None) is not None:
         cmd_args["min_stop_step"] = int(args.min_stop_step)
+    if getattr(args, "stage_prof_json", None):
+        cmd_args["stage_prof_json"] = str(args.stage_prof_json)
     return cmd_args
 
 
@@ -1246,6 +1249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--beta-depth", type=float, default=None)
     parser.add_argument("--p-stop", type=float, default=None)
     parser.add_argument("--min-stop-step", type=int, default=None)
+    parser.add_argument("--stage-prof-json", default=None)
     parser.add_argument("--boot-timeout", type=float, default=600.0)
     parser.add_argument("--epoch-timeout", type=float, default=600.0)
     args = parser.parse_args(argv)

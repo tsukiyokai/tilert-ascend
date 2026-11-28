@@ -55,6 +55,9 @@ public:
     {}
 
     __aicore__ inline void Process();
+#ifdef K113202_PROLOG_IDX_OVERLAP
+    __aicore__ inline void SetOverlapIdx(bool enable) { overlapIdx_ = enable; }
+#endif
 #ifdef L78_KV_ONLY_COMMIT
     __aicore__ inline void ProcessKvOnly();
 #endif
@@ -86,7 +89,8 @@ private:
     {
         if constexpr (!MLAPT::enableDequantOpt && !MLAPT::enableGroupComputeOpt &&
                       std::is_same<mmQcQrInputType, int8_t>::value) {
-            return (baseParams_->numHeadSize == 4U) &&
+            return overlapIdx_ &&
+                   (baseParams_->numHeadSize == 4U) &&
                    (baseParams_->headSizeCkv == 512U) &&
                    (mmQnParam_.k == 192U) &&
                    (baseParams_->mm1BlockNum + baseParams_->mm2BlockNum <= 24U) &&
@@ -202,6 +206,9 @@ private:
     uint32_t curStepVecFrontToken_;
     uint64_t dequantScaleCqSize_ = 1;
     bool enableSmoothScalesCq_;
+#ifdef K113202_PROLOG_IDX_OVERLAP
+    bool overlapIdx_ = false;
+#endif
     static constexpr uint32_t cvMode = MLAPT::cvRatio;
     uint32_t cvRatio_ = 2U;
 
@@ -1534,15 +1541,23 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::MatmulQnWeightPreload(int64_t
 #ifdef K113100_TP16_PROLOG_MM4_BAL
         if constexpr (!needQnDynamicQuant) {
             if (baseParams_->numHeadSize == 4U && baseParams_->headSizeCkv == 512U && mmQnParam_.k == 192U) {
-                constexpr uint32_t kMm4Cores = 8U;
-                constexpr uint32_t kCols0 = 256U;
-                if (blockIdx_ >= kMm4Cores) {
+#ifdef K113202_PROLOG_IDX_OVERLAP
+                if (SkipAic8PlusTailSync()) {
+                    if (blockIdx_ >= 8U) {
+                        return;
+                    }
+                    uint32_t nL1Offset0 = (blockIdx_ >> 2U) * 256U;
+                    LoadL1B<mmQnInputType, DataFormat::ND, false>(
+                        weightUkGm_[weightUkOffset + nL1Offset0], 256U, 512U, 192U, 192U, bufParam_);
                     return;
                 }
-                uint32_t subIdx = blockIdx_ >> 2U;
-                uint32_t nL1Offset0 = subIdx * kCols0;
+#endif
+                if (blockIdx_ >= 16U) {
+                    return;
+                }
+                uint32_t nL1Offset0 = (blockIdx_ >> 2U) * 128U;
                 LoadL1B<mmQnInputType, DataFormat::ND, false>(
-                    weightUkGm_[weightUkOffset + nL1Offset0], kCols0, 512U, 192U, 192U, bufParam_);
+                    weightUkGm_[weightUkOffset + nL1Offset0], 128U, 512U, 192U, 192U, bufParam_);
                 return;
             }
         }
@@ -1643,8 +1658,43 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::MatmulQnSyncDynamicQuantAndMu
         }
 #ifdef K113100_TP16_PROLOG_MM4_BAL
         if (baseParams_->numHeadSize == 4U && baseParams_->headSizeCkv == 512U && mmQnParam_.k == 192U) {
-            constexpr uint32_t kMm4Cores = 8U;
-            constexpr uint32_t kCols0 = 256U;
+#ifdef K113202_PROLOG_IDX_OVERLAP
+            if (SkipAic8PlusTailSync()) {
+                if (blockIdx_ >= 8U) {
+                    return;
+                }
+                using O_L0C = typename std::conditional<std::is_same<mmQnInputType, int8_t>::value, int32_t, float>::type;
+                uint32_t mSize = Align(mmQnParam_.m, BLOCK_CUBE_SIZE);
+                mmLocalTensors<mmQnInputType, O_L0C> localTensors;
+                localTensors.Init(bufParam_);
+                LoadL1A(mmQcQrResDequantGm_[qcOffset], mmQnParam_.m, mmQnParam_.kL1StepSize, mmQnParam_.orgKa, bufParam_);
+                AscendC::WaitFlag<HardEvent::MTE2_MTE1>((bufParam_.aL1BufIter & 1u) + A_EVENT0);
+                LocalTensor<mmQnInputType> aL1 =
+                    localTensors.aL1Tensor[(bufParam_.aL1BufIter & 1u) * (L1_A_SIZE / sizeof(mmQnInputType))];
+                uint32_t nL1Offset0 = (blockIdx_ >> 2U) * 256U;
+                AscendC::WaitFlag<HardEvent::FIX_M>((bufParam_.cL0BufIter & 1u) + L0C_EVENT0);
+                LocalTensor<O_L0C> cL0 =
+                    localTensors.cL0Tensor[(bufParam_.cL0BufIter & 1u) * (L0C_PP_SIZE / sizeof(O_L0C))];
+                AscendC::WaitFlag<HardEvent::MTE2_MTE1>((bufParam_.bL1BufIter & 1u) + B_EVENT0);
+                LocalTensor<mmQnInputType> bL1 =
+                    localTensors.bL1Tensor[(bufParam_.bL1BufIter & 1u) * (L1_B_SIZE / sizeof(mmQnInputType))];
+                MmadParams mmadParams = MmadParams(mSize, 256U, mmQnParam_.baseK, UNIT_FLAG_DISABLE, false, true);
+                int64_t aOffset = 0;
+                MatmulL1<mmQnInputType, mmQnOutputType, dequantScaleType, O_L0C, false>(
+                    cL0, aL1, bL1, localTensors, bufParam_, mmQnParam_, 0U, 1U, mmadParams, aOffset);
+                AscendC::SetFlag<HardEvent::MTE1_MTE2>((bufParam_.bL1BufIter & 1u) + B_EVENT0);
+                bufParam_.bL1BufIter++;
+                GetTensorC<mmQnInputType, mmQnOutputType, O_L0C, false>(
+                    mmQnResGm_[qnResOffset + nL1Offset0], cL0, mmQnParam_.m, 256U, mSize, mmQnParam_.orgKc, bufParam_);
+                AscendC::SetFlag<HardEvent::FIX_M>((bufParam_.cL0BufIter & 1u) + L0C_EVENT0);
+                bufParam_.cL0BufIter++;
+                AscendC::SetFlag<HardEvent::MTE1_MTE2>((bufParam_.aL1BufIter & 1u) + A_EVENT0);
+                bufParam_.aL1BufIter++;
+                return;
+            }
+#endif
+            constexpr uint32_t kMm4Cores = 16U;
+            constexpr uint32_t kCols0 = 128U;
             if (blockIdx_ >= kMm4Cores) {
                 return;
             }

@@ -1980,8 +1980,6 @@ __aicore__ inline void DraftWalkImpl(
         }
         AscendC::SyncAll<false>();
 
-        const uint64_t h_sq_global_gm =
-            args.prolog_comm_out_gm + 17ULL * 6144ULL * sizeof(bfloat16_t);
         uint32_t ep_sq = 0U;
         if ASCEND_IS_AIV {
             ep_sq = ++win_seq;
@@ -1990,17 +1988,11 @@ __aicore__ inline void DraftWalkImpl(
             const PrefetchSpan eh_pf[1] = {{args.w_eh_step_nz_gm[s_idx], kWehBytes}};
             PrefetchSpansAic(pipe, eh_pf, 1);
         }
-        dspine_shared::Inline1HopEmbRecvRotSq(
+        dspine_shared::Inline1HopEmbRecvRotDualNorm(
             pipe, args.comm_win_gm, ep_emb, ep_sq, args.active_toks_gm,
             args.rot_part_gm, args.rot_b_step_gm[s_idx], args.prolog_comm_out_gm,
-            h_sq_global_gm, eff, args.emb_vocab_start, args.emb_vocab_end, args.rank);
-        if ASCEND_IS_AIV {
-            pipe.Reset();
-        }
-        dspine_shared::RunStep3cDualRmsNormSlice(
-            pipe, args.prolog_comm_out_gm, args.enorm_step_gm[s_idx],
-            args.hnorm_step_gm[s_idx], args.eh_in_gm, eff, args.rank, args.norm_eps, true,
-            h_sq_global_gm, args.rot_part_gm);
+            args.enorm_step_gm[s_idx], args.hnorm_step_gm[s_idx], args.eh_in_gm,
+            eff, args.emb_vocab_start, args.emb_vocab_end, args.rank, args.norm_eps);
         if ASCEND_IS_AIV {
             pipe.Reset();
         }
@@ -2889,7 +2881,7 @@ def _l78_defs_for_world(world_size: int = 16) -> tuple[str, ...]:
             if not d.startswith("-DATTENTION_HEADS=") and d not in drop
         )
         extra = (
-            "-DK112140_SIP_RED1_MIN_ROWS=8",
+            "-DK112140_SIP_RED1_MIN_ROWS=1",
             "-DK112184_IDX_FRONT_OPT=1",
             "-DK112192_DIRECT_IDX_Q14=1",
             "-DK112160_AIV_DSB_OPT=1",

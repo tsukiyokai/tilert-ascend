@@ -462,6 +462,256 @@ __aicore__ inline void Inline1HopEmbPush(
     }
 }
 
+__aicore__ inline void Inline1HopEmbRecvRotDualNorm(
+    TPipe& pipe,
+    uint64_t comm_win_gm,
+    uint32_t ep_emb,
+    uint32_t ep_sq,
+    uint64_t active_toks_gm,
+    uint64_t rot_part_gm,
+    uint64_t rot_bias_gm,
+    uint64_t emb_out_gm,
+    uint64_t enorm_w_gm,
+    uint64_t hnorm_w_gm,
+    uint64_t eh_in_gm,
+    int32_t b_rows,
+    int32_t vocab_start,
+    int32_t vocab_end,
+    int32_t rank,
+    float eps)
+{
+    if ASCEND_IS_AIV {
+        const int32_t aiv = GetBlockIdx();
+        TBuf<TPosition::VECCALC> b_toks;
+        pipe.InitBuffer(b_toks, 64);
+        auto ub_toks = b_toks.Get<int64_t>();
+        GlobalTensor<int64_t> g_toks;
+        g_toks.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(active_toks_gm), 8);
+        DataCopy(ub_toks, g_toks, 8);
+        Fence<HardEvent::MTE2_S>();
+
+        __gm__ float* loc_sq_base = reinterpret_cast<__gm__ float*>(
+            DspinePayloadPtr(comm_win_gm, ep_sq, 13));
+
+        if (aiv < kDspineWorldSize) {
+            TBuf<TPosition::VECCALC> b_bf16, b_bias, b_f1, b_f2, b_work, b_sum, b_sq16, b_flg;
+            pipe.InitBuffer(b_bf16, kDspineShardDim * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_bias, kDspineShardDim * sizeof(bfloat16_t));
+            pipe.InitBuffer(b_f1, kDspineShardDim * sizeof(float));
+            pipe.InitBuffer(b_f2, kDspineShardDim * sizeof(float));
+            pipe.InitBuffer(b_work, kDspineShardDim * sizeof(float));
+            pipe.InitBuffer(b_sum, 64);
+            pipe.InitBuffer(b_sq16, 256 * sizeof(float));
+            pipe.InitBuffer(b_flg, 256 * sizeof(int32_t));
+
+            auto ub_bf16 = b_bf16.Get<bfloat16_t>();
+            auto ub_bias = b_bias.Get<bfloat16_t>();
+            auto ub_f1 = b_f1.Get<float>();
+            auto ub_f2 = b_f2.Get<float>();
+            auto ub_work = b_work.Get<float>();
+            auto ub_sum = b_sum.Get<float>();
+            auto ub_sq16 = b_sq16.Get<float>();
+            auto ub_flg = b_flg.Get<int32_t>();
+
+            GlobalTensor<bfloat16_t> g_rot, g_rbias;
+            g_rot.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(rot_part_gm), b_rows * kDspineShardDim);
+            g_rbias.SetGlobalBuffer(
+                reinterpret_cast<__gm__ bfloat16_t*>(rot_bias_gm), kDspineShardDim);
+
+            if (aiv < b_rows) {
+                DataCopy(ub_bias, g_rbias, kDspineShardDim);
+                DataCopy(ub_bf16, g_rot[aiv * kDspineShardDim], kDspineShardDim);
+                Fence<HardEvent::MTE2_V>();
+                Cast(ub_f1, ub_bf16, RoundMode::CAST_NONE, kDspineShardDim);
+                Cast(ub_f2, ub_bias, RoundMode::CAST_NONE, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Add(ub_f1, ub_f1, ub_f2, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Cast(ub_bf16, ub_f1, RoundMode::CAST_RINT, kDspineShardDim);
+                Fence<HardEvent::V_MTE3>();
+                DataCopy(g_rot[aiv * kDspineShardDim], ub_bf16, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Cast(ub_f1, ub_bf16, RoundMode::CAST_NONE, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Mul(ub_f1, ub_f1, ub_f1, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                ReduceSum(ub_sum, ub_f1, ub_work, kDspineShardDim);
+                Fence<HardEvent::V_S>();
+                ub_sq16.SetValue(0, ub_sum.GetValue(0));
+                Fence<HardEvent::S_MTE3>();
+                GlobalTensor<float> g_lsq;
+                g_lsq.SetGlobalBuffer(
+                    loc_sq_base + static_cast<int64_t>(rank) * 16 + aiv * 2, 8);
+                DataCopyPad(g_lsq, ub_sq16, DataCopyExtParams{1, sizeof(float), 0, 0, 0});
+                Fence<HardEvent::MTE3_S>();
+            }
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+
+            if (aiv >= 1) {
+                const int32_t peer = (rank + aiv) & (kDspineWorldSize - 1);
+                GlobalTensor<float> g_lsq, g_rsq;
+                g_lsq.SetGlobalBuffer(loc_sq_base + static_cast<int64_t>(rank) * 16, 16);
+                __gm__ float* rem_sq = reinterpret_cast<__gm__ float*>(
+                    aclshmem_ptr(loc_sq_base + static_cast<int64_t>(rank) * 16, peer));
+                g_rsq.SetGlobalBuffer(rem_sq, 16);
+                DataCopy(ub_sum, g_lsq, 16);
+                Fence<HardEvent::MTE2_MTE3>();
+                DataCopy(g_rsq, ub_sum, 16);
+                Fence<HardEvent::MTE3_S>();
+                PipeBarrier<PIPE_ALL>();
+                DataSyncBarrier<MemDsbT::DDR>();
+                __gm__ int32_t* rem_sig = reinterpret_cast<__gm__ int32_t*>(
+                    aclshmem_ptr(DspineFlagPtr(comm_win_gm, ep_sq, 16 + rank), peer));
+                *rem_sig = static_cast<int32_t>(ep_sq);
+                dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(rem_sig));
+            } else {
+                GlobalTensor<int32_t> g_flg;
+                g_flg.SetGlobalBuffer(
+                    DspineFlagPtr(comm_win_gm, ep_sq, 16), kDspineWorldSize * 16);
+                uint32_t pend = ((1U << kDspineWorldSize) - 1U) ^ (1U << rank);
+                const int32_t sig_sq = static_cast<int32_t>(ep_sq);
+                while (pend != 0U) {
+                    DataCopy(ub_flg, g_flg, kDspineWorldSize * 16);
+                    Fence<HardEvent::MTE2_S>();
+                    uint32_t rem = pend;
+                    while (rem != 0U) {
+                        const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
+                        rem &= (rem - 1U);
+                        if (ub_flg.GetValue(p * 16) == sig_sq) {
+                            pend &= ~(1U << p);
+                        }
+                    }
+                    if (pend != 0U) {
+                        Fence<HardEvent::S_MTE2>();
+                    }
+                }
+                GlobalTensor<float> g_sq_all;
+                g_sq_all.SetGlobalBuffer(loc_sq_base, 16 * 16);
+                DataCopy(ub_sq16, g_sq_all, 16 * 16);
+                GlobalTensor<bfloat16_t> g_hw, g_eh;
+                g_hw.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(hnorm_w_gm), 6144);
+                g_eh.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ bfloat16_t*>(eh_in_gm), b_rows * kDspineEhIn);
+                DataCopy(ub_bias, g_hw[rank * kDspineShardDim], kDspineShardDim);
+                Fence<HardEvent::MTE2_S>();
+                Fence<HardEvent::MTE2_V>();
+                Cast(ub_f2, ub_bias, RoundMode::CAST_NONE, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                for (int32_t r = 0; r < b_rows; ++r) {
+                    float t8[8], t4[4], t2[2];
+                    for (int32_t k = 0; k < 8; ++k) {
+                        t8[k] = ub_sq16.GetValue(k * 16 + r * 2)
+                            + ub_sq16.GetValue((k + 8) * 16 + r * 2);
+                    }
+                    for (int32_t k = 0; k < 4; ++k) {
+                        t4[k] = t8[k] + t8[k + 4];
+                    }
+                    t2[0] = t4[0] + t4[2];
+                    t2[1] = t4[1] + t4[3];
+                    const float mean_eps = (t2[0] + t2[1]) * (1.0F / 6144.0F) + eps;
+                    DataCopy(ub_bf16, g_rot[r * kDspineShardDim], kDspineShardDim);
+                    Fence<HardEvent::S_V>();
+                    Duplicate(ub_sum, mean_eps, 8);
+                    PipeBarrier<PIPE_V>();
+                    Rsqrt(ub_sum, ub_sum, 8);
+                    Fence<HardEvent::V_S>();
+                    const float rstd = ub_sum.GetValue(0);
+                    Fence<HardEvent::S_V>();
+                    Fence<HardEvent::MTE2_V>();
+                    Cast(ub_f1, ub_bf16, RoundMode::CAST_NONE, kDspineShardDim);
+                    PipeBarrier<PIPE_V>();
+                    Muls(ub_work, ub_f1, rstd, kDspineShardDim);
+                    PipeBarrier<PIPE_V>();
+                    Mul(ub_work, ub_work, ub_f2, kDspineShardDim);
+                    PipeBarrier<PIPE_V>();
+                    Cast(ub_bf16, ub_work, RoundMode::CAST_RINT, kDspineShardDim);
+                    Fence<HardEvent::V_MTE3>();
+                    DataCopy(g_eh[r * kDspineEhIn + kDspineShardDim], ub_bf16, kDspineShardDim);
+                    Fence<HardEvent::MTE3_MTE2>();
+                }
+            }
+        } else {
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+            const int32_t r = (aiv - kDspineWorldSize) >> 1;
+            if (((aiv & 1) == 0) && r < b_rows) {
+                TBuf<TPosition::VECCALC> b_x, b_g, b_xf, b_sq, b_work, b_gf, b_sum;
+                pipe.InitBuffer(b_x, 6144 * 2);
+                pipe.InitBuffer(b_g, kDspineShardDim * 2);
+                pipe.InitBuffer(b_xf, 6144 * 4);
+                pipe.InitBuffer(b_sq, 6144 * 4);
+                pipe.InitBuffer(b_work, 6144 * 4);
+                pipe.InitBuffer(b_gf, kDspineShardDim * 4);
+                pipe.InitBuffer(b_sum, 64);
+                auto ub_x = b_x.Get<bfloat16_t>();
+                auto ub_g = b_g.Get<bfloat16_t>();
+                auto ub_xf = b_xf.Get<float>();
+                auto ub_sq = b_sq.Get<float>();
+                auto ub_work = b_work.Get<float>();
+                auto ub_gf = b_gf.Get<float>();
+                auto ub_sum = b_sum.Get<float>();
+
+                GlobalTensor<bfloat16_t> g_ew, g_eh;
+                g_ew.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(enorm_w_gm), 6144);
+                g_eh.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ bfloat16_t*>(eh_in_gm), b_rows * kDspineEhIn);
+                DataCopy(ub_g, g_ew[rank * kDspineShardDim], kDspineShardDim);
+
+                const int64_t tok = ub_toks.GetValue(r);
+                if (tok < vocab_start || tok >= vocab_end) {
+                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, ep_emb, r);
+                    while (true) {
+                        dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                            const_cast<__gm__ int32_t*>(sig)));
+                        if (*sig == static_cast<int32_t>(ep_emb)) {
+                            break;
+                        }
+                    }
+                    __gm__ bfloat16_t* loc_emb = reinterpret_cast<__gm__ bfloat16_t*>(
+                        DspinePayloadPtr(comm_win_gm, ep_emb, 0))
+                        + static_cast<int64_t>(r) * 6144;
+                    GlobalTensor<bfloat16_t> g_src;
+                    g_src.SetGlobalBuffer(loc_emb, 6144);
+                    DataCopy(ub_x, g_src, 6144);
+                } else {
+                    GlobalTensor<bfloat16_t> g_loc;
+                    g_loc.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t*>(emb_out_gm)
+                            + static_cast<int64_t>(r) * 6144,
+                        6144);
+                    DataCopy(ub_x, g_loc, 6144);
+                }
+                Fence<HardEvent::MTE2_V>();
+                Cast(ub_xf, ub_x, RoundMode::CAST_NONE, 6144);
+                Cast(ub_gf, ub_g, RoundMode::CAST_NONE, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Mul(ub_sq, ub_xf, ub_xf, 6144);
+                PipeBarrier<PIPE_V>();
+                ReduceSum(ub_sum, ub_sq, ub_work, 6144);
+                Fence<HardEvent::V_S>();
+                const float mean_eps = ub_sum.GetValue(0) * (1.0F / 6144.0F) + eps;
+                Fence<HardEvent::S_V>();
+                Duplicate(ub_sum, mean_eps, 8);
+                PipeBarrier<PIPE_V>();
+                Rsqrt(ub_sum, ub_sum, 8);
+                Fence<HardEvent::V_S>();
+                const float rstd = ub_sum.GetValue(0);
+                Fence<HardEvent::S_V>();
+                Muls(ub_sq, ub_xf[rank * kDspineShardDim], rstd, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Mul(ub_sq, ub_sq, ub_gf, kDspineShardDim);
+                PipeBarrier<PIPE_V>();
+                Cast(ub_g, ub_sq, RoundMode::CAST_RINT, kDspineShardDim);
+                Fence<HardEvent::V_MTE3>();
+                DataCopy(g_eh[r * kDspineEhIn], ub_g, kDspineShardDim);
+            }
+        }
+        Publish();
+    }
+}
+
 __aicore__ inline void Inline1HopEmbRecvRotSq(
     TPipe& pipe,
     uint64_t comm_win_gm,
@@ -3016,13 +3266,14 @@ __aicore__ inline void RunDraftHeadTopk(
         Fence<HardEvent::S_MTE3>();
         DataCopy(g_work[aiv * 16], ub_out, 16);
         uint32_t epoch = explicit_epoch;
-        if (comm_win_gm != 0ULL && explicit_epoch == 0U && aiv < ranks) {
+        const int32_t slot = ((aiv & 1) == 0) ? (aiv >> 1) : ranks;
+        if (comm_win_gm != 0ULL && explicit_epoch == 0U && slot < ranks) {
             epoch = DspineReadSeq(comm_win_gm) + 1U;
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
 
-        if (aiv < ranks) {
+        if (slot < ranks) {
             DataCopy(ub_work, g_work, 48 * 16);
             Fence<HardEvent::MTE2_S>();
             Fence<HardEvent::S_V>();
@@ -3087,14 +3338,14 @@ __aicore__ inline void RunDraftHeadTopk(
             }
             Fence<HardEvent::S_MTE3>();
             if (comm_win_gm == 0ULL) {
-                if (aiv == 0) {
+                if (slot == 0) {
                     DataCopy(g_gather[rank * 64], ub_out, 64);
                 }
                 Publish();
                 pipe.Reset();
                 return;
             }
-            if (aiv == 0) {
+            if (slot == 0) {
                 GlobalTensor<float> g_gout;
                 g_gout.SetGlobalBuffer(
                     reinterpret_cast<__gm__ float*>(gather_out_gm), ranks * 64);
@@ -3106,7 +3357,7 @@ __aicore__ inline void RunDraftHeadTopk(
                 }
                 PipeBarrier<PIPE_ALL>();
             } else {
-                const int32_t peer = (rank + aiv) & (ranks - 1);
+                const int32_t peer = (rank + slot) & (ranks - 1);
                 GlobalTensor<float> g_rem;
                 g_rem.SetGlobalBuffer(
                     reinterpret_cast<__gm__ float*>(
@@ -5031,7 +5282,9 @@ __aicore__ inline void RunTargetProlog(
         }
         SyncAll<true>();
 
-        if (aiv < active) {
+        const int32_t r_start =
+            (active <= 24) ? (((aiv & 1) == 0) ? (aiv >> 1) : active) : aiv;
+        if (r_start < active) {
             GlobalTensor<bfloat16_t> g_plane;
             g_plane.SetGlobalBuffer(plane_base, static_cast<int64_t>(width) * 6144);
             DataCopy(ub_g, g_gamma, 6144);
@@ -5039,7 +5292,7 @@ __aicore__ inline void RunTargetProlog(
             Cast(ub_gf, ub_g, RoundMode::CAST_NONE, 6144);
             PipeBarrier<PIPE_V>();
 
-            for (int32_t r = aiv; r < active; r += 48) {
+            for (int32_t r = r_start; r < active; r += 48) {
                 const int32_t tok = ub_ids.GetValue(r);
                 const int64_t row_off = static_cast<int64_t>(r) * 6144;
                 if (tok >= vocab_start && tok < vocab_end) {
@@ -5416,7 +5669,8 @@ __aicore__ inline void RunTargetHeadResolve(
 
     if ASCEND_IS_AIV {
         const int32_t aiv = GetBlockIdx();
-        if (aiv < eff) {
+        const int32_t r_start = (eff <= 24) ? (((aiv & 1) == 0) ? (aiv >> 1) : eff) : aiv;
+        if (r_start < eff) {
             TBuf<TPosition::VECCALC> b_x1, b_x2, b_g, b_xf, b_sq, b_gf, b_sum;
             pipe.InitBuffer(b_x1, kHidden * 2);
             pipe.InitBuffer(b_x2, kHidden * 2);
@@ -5445,7 +5699,7 @@ __aicore__ inline void RunTargetHeadResolve(
             Cast(ub_gf, ub_g, RoundMode::CAST_NONE, kHidden);
             PipeBarrier<PIPE_V>();
 
-            for (int32_t r = aiv; r < eff; r += 48) {
+            for (int32_t r = r_start; r < eff; r += 48) {
                 const int64_t row_off = static_cast<int64_t>(r) * kHidden;
                 DataCopy(ub_x1, g_x1[row_off], kHidden);
                 DataCopy(ub_x2, g_x2[row_off], kHidden);

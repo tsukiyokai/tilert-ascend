@@ -119,6 +119,8 @@ struct SplitCoreInfo {
     uint32_t bN2End = 0U;
     uint32_t gS1Start = 0U;
     uint32_t gS1End = 0U;
+    int32_t ldCubeId = -1;
+    int32_t ldInnerS1Idx = -1;
     bool isLD = false;
     bool isCoreEnable = false;
 };

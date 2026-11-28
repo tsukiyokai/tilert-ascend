@@ -50,7 +50,7 @@ public:
 
     __aicore__ inline LightningIndexerServiceVector(){};
     __aicore__ inline void ProcessVec(const LICommon::RunInfo& info);
-    __aicore__ inline void ProcessLD();
+    __aicore__ inline void ProcessLD(int32_t ldCubeId = -1, int32_t ldInnerS1Idx = -1);
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void InitParams(const struct LICommon::ConstInfo& constInfo,
                                       const LITilingData* __restrict tilingData);
@@ -662,9 +662,9 @@ __aicore__ inline void LightningIndexerServiceVector<LIT>::ProcessVec(const LICo
 }
 
 template <typename LIT>
-__aicore__ inline void LightningIndexerServiceVector<LIT>::ProcessLD()
+__aicore__ inline void LightningIndexerServiceVector<LIT>::ProcessLD(int32_t ldCubeId, int32_t ldInnerS1Idx)
 {
-    int32_t curCubeId = blockId_ / 2;
+    int32_t curCubeId = (ldCubeId >= 0) ? ldCubeId : (blockId_ / 2);
     int32_t tmpCubeId = curCubeId;
 
     int64_t s2ActSeq;
@@ -687,25 +687,33 @@ __aicore__ inline void LightningIndexerServiceVector<LIT>::ProcessLD()
 
 
     uint32_t s1LdStartIdx = 0;
-    uint32_t s1ProcNum = 0;
+    uint32_t s1VecNum = 0;
     uint64_t paramGmCoreOffset = tmpCubeId * s1BaseSize_ * 2 * paramNum_;
-    for (uint32_t innerS1Idx = 0; innerS1Idx < s1BaseSize_; innerS1Idx++) {
-        needFd = vec1ParamGm.GetValue(paramGmCoreOffset + innerS1Idx * 2 * paramNum_ + paramNum_);
-        if (needFd == 1) {
-            s1LdStartIdx = (s1ProcNum == 0) ? innerS1Idx : s1LdStartIdx;
-            s1ProcNum++;
+    if (ldCubeId >= 0 && ldInnerS1Idx >= 0) {
+        needFd = vec1ParamGm.GetValue(
+            paramGmCoreOffset + static_cast<uint32_t>(ldInnerS1Idx) * 2 * paramNum_ + paramNum_);
+        if (needFd != 1) {
+            return;
         }
-    }
-
-    if (s1ProcNum == 0) {
-        return;
-    }
-
-
-    uint32_t s1VecNum = CeilDiv(s1ProcNum, 2);
-    if (blockId_ % 2 == 1) {
-        s1LdStartIdx = s1LdStartIdx + s1VecNum;
-        s1VecNum = s1ProcNum - s1VecNum;
+        s1LdStartIdx = static_cast<uint32_t>(ldInnerS1Idx);
+        s1VecNum = 1U;
+    } else {
+        uint32_t s1ProcNum = 0;
+        for (uint32_t innerS1Idx = 0; innerS1Idx < s1BaseSize_; innerS1Idx++) {
+            needFd = vec1ParamGm.GetValue(paramGmCoreOffset + innerS1Idx * 2 * paramNum_ + paramNum_);
+            if (needFd == 1) {
+                s1LdStartIdx = (s1ProcNum == 0) ? innerS1Idx : s1LdStartIdx;
+                s1ProcNum++;
+            }
+        }
+        if (s1ProcNum == 0) {
+            return;
+        }
+        s1VecNum = CeilDiv(s1ProcNum, 2);
+        if (blockId_ % 2 == 1) {
+            s1LdStartIdx = s1LdStartIdx + s1VecNum;
+            s1VecNum = s1ProcNum - s1VecNum;
+        }
     }
     for (uint32_t innerS1Idx = s1LdStartIdx; innerS1Idx < s1LdStartIdx + s1VecNum; innerS1Idx++) {
 

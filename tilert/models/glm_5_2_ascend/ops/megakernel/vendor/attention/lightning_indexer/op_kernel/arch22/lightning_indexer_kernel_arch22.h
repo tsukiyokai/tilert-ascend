@@ -294,7 +294,27 @@ __aicore__ void inline LightningIndexerKernel<LIT>::SplitCore(uint32_t curCoreId
                 info.s2Start = k * 3U;
                 info.s2End = Min(info.s2Start + 2U, keyBlocks - 1U);
             }
-            info.isLD = curCoreIdx < coreNum && k == 0U;
+            if ASCEND_IS_AIV {
+                const uint32_t vid = static_cast<uint32_t>(GetBlockIdx());
+                if (querySize <= 24U) {
+                    const uint32_t tok = vid >> 1U;
+                    if ((vid & 1U) == 0U && tok < querySize) {
+                        info.isLD = true;
+                        info.ldCubeId = static_cast<int32_t>((tok >> 3U) * 6U);
+                        info.ldInnerS1Idx = static_cast<int32_t>(tok & 7U);
+                    } else {
+                        info.isLD = false;
+                    }
+                } else if (vid < querySize) {
+                    info.isLD = true;
+                    info.ldCubeId = static_cast<int32_t>((vid >> 3U) * 6U);
+                    info.ldInnerS1Idx = static_cast<int32_t>(vid & 7U);
+                } else {
+                    info.isLD = false;
+                }
+            } else {
+                info.isLD = curCoreIdx < coreNum && k == 0U;
+            }
             return;
         }
     }
@@ -692,7 +712,7 @@ __aicore__ inline void LightningIndexerKernel<LIT>::ProcessDecode()
         ICachePreLoad(LD_PREFETCH_LEN);
         SyncAll();
         if (splitCoreInfo.isLD) {
-            vectorService.ProcessLD();
+            vectorService.ProcessLD(splitCoreInfo.ldCubeId, splitCoreInfo.ldInnerS1Idx);
         }
     }
 }

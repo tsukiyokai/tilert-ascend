@@ -1017,12 +1017,120 @@ class Glm52AscendShowHands:
             res["all_ranks_cache_parity"] = same_tgt and same_dft
         return res
 
+    def _profile_stages(self, out_path: str, max_steps: int) -> None:
+        import torch
+
+        dev = self.device
+        max_pos = self.prefix.prefix_len + int(max_steps)
+        names = (
+            "prolog_meta",
+            "draft_walk",
+            "target_prolog",
+            "chain78",
+            "target_head",
+            "resolve_adv",
+            "compact_commit",
+            "receipts",
+        )
+        totals = {k: 0.0 for k in names}
+        rounds = 12
+        warmup = 2
+        with torch.npu.device(dev), torch.inference_mode():
+            self.prefix.restore()
+            self._reset_round_state(max_steps, -1)
+            self.drafter.seed_round0_eager()
+            evs = [torch.npu.Event(enable_timing=True) for _ in range(len(names) + 1)]
+            w = self.width
+            local_vocab = VOCAB_SIZE // self.world_size
+            vocab_start = self.rank * local_vocab
+            vocab_end = (self.rank + 1) * local_vocab
+            stream = self.cap_stream
+            stream_ptr = ctypes.c_void_p(stream.npu_stream)
+            with torch.npu.stream(stream):
+                torch.ops.tilert.set_active_tokens_ptr(self.dyn_w, True, True)
+                for idx in range(rounds):
+                    if self.tp_group is not None:
+                        torch.distributed.barrier(group=self.tp_group)
+                    evs[0].record(stream)
+                    self.drafter.emit_prolog_prepare_meta(self.state_dev, self.receipt_ring_dev)
+                    evs[1].record(stream)
+                    self.drafter.emit_draft_stage()
+                    evs[2].record(stream)
+                    self.ops_cdll.tilert_dspine_target_prolog_launch(
+                        stream_ptr,
+                        self.drafter.sync_addr,
+                        self.dyn_w.data_ptr(),
+                        self.t_input_ids.data_ptr(),
+                        self.arena.embed_w.data_ptr(),
+                        self.arena.layers[0].input_gamma.data_ptr(),
+                        self.t_emb_out.data_ptr(),
+                        self.l0_normed.data_ptr(),
+                        self.drafter.comm_win,
+                        w,
+                        VOCAB_SIZE,
+                        vocab_start,
+                        vocab_end,
+                        self.rank,
+                        self.world_size,
+                        RMS_NORM_EPS,
+                    )
+                    evs[3].record(stream)
+                    self.prepared_chain.launch()
+                    evs[4].record(stream)
+                    self.ops_cdll.tilert_dspine_target_head_resolve_launch(
+                        stream_ptr,
+                        self.drafter.sync_addr,
+                        self.dyn_w.data_ptr(),
+                        self._l77_output.data_ptr(),
+                        self._l77_bridge1.data_ptr(),
+                        self.arena.norm_w.data_ptr(),
+                        self.arena.lm_head_w_nz.data_ptr(),
+                        self.target_hidden.data_ptr(),
+                        self.target_logits_ws.data_ptr(),
+                        self.target_argmax_work.data_ptr(),
+                        self.target_tokens.data_ptr(),
+                        self.drafter.comm_win,
+                        w,
+                        local_vocab,
+                        vocab_start,
+                        self.rank,
+                        self.world_size,
+                        RMS_NORM_EPS,
+                    )
+                    evs[5].record(stream)
+                    self.drafter.emit_resolve_and_advance(
+                        self.state_dev,
+                        self.receipt_ring_dev,
+                        self.receipt_toks_dev,
+                        max_pos,
+                        -1,
+                    )
+                    evs[6].record(stream)
+                    self.drafter.emit_compact_and_commit_seed(include_compact=True)
+                    evs[7].record(stream)
+                    self.receipt_ring_cpu.copy_(self.receipt_ring_dev, non_blocking=True)
+                    self.receipt_toks_cpu.copy_(self.receipt_toks_dev, non_blocking=True)
+                    evs[8].record(stream)
+                    stream.synchronize()
+                    if idx >= warmup:
+                        for j, k in enumerate(names):
+                            totals[k] += float(evs[j].elapsed_time(evs[j + 1]))
+            self.prefix.restore()
+            self._reset_round_state(max_steps, -1)
+        if self.rank == 0:
+            n = float(rounds - warmup)
+            avg = {k: round(totals[k] / n, 4) for k in names}
+            avg["total_ms"] = round(sum(avg.values()), 4)
+            avg["non78_ms"] = round(avg["total_ms"] - avg["chain78"], 4)
+            Path(out_path).write_text(json.dumps(avg, indent=2), encoding="utf-8")
+
     def warmup_and_run(
         self,
         warmups: int = 2,
         formals: int = 5,
         max_steps: int = 1023,
         check_serial: bool = False,
+        stage_prof_json: str | None = None,
     ) -> dict[str, Any]:
         import torch
 
@@ -1119,6 +1227,10 @@ class Glm52AscendShowHands:
                     )
                 )
             serial_draft_match = serial_dig == last["draft_state"]
+
+        stage_prof_path = stage_prof_json or os.environ.get("TILERT_STAGE_PROF_JSON")
+        if stage_prof_path:
+            self._profile_stages(stage_prof_path, max_steps)
 
         prompt_json = self.case_dir / "prompt.json"
         if prompt_json.is_file():
