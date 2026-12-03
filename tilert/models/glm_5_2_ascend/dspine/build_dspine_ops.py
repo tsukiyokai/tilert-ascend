@@ -967,9 +967,9 @@ __aicore__ inline void Inline1HopRsAgBf16(
             GlobalTensor<int32_t> g_flg;
             g_flg.SetGlobalBuffer(DspineFlagPtr(comm_win_gm, epoch, r_sub * 16), 256);
             uint32_t pend = 0xFFFFU ^ (1U << rank);
-            while (pend != 0U) {
-                DataCopy(ub_flg, g_flg, 256);
-                Fence<HardEvent::MTE2_S>();
+            DataCopy(ub_flg, g_flg, 256);
+            Fence<HardEvent::MTE2_S>();
+            {
                 uint32_t rem = pend;
                 while (rem != 0U) {
                     const int32_t p = static_cast<int32_t>(__builtin_ctz(rem));
@@ -984,8 +984,26 @@ __aicore__ inline void Inline1HopRsAgBf16(
                         pend &= ~(1U << p);
                     }
                 }
-                if (pend != 0U) {
-                    Fence<HardEvent::S_MTE2>();
+            }
+            const uint32_t rot = static_cast<uint32_t>(aiv) & 15U;
+            while (pend != 0U) {
+                uint32_t rem = (rot == 0U) ? pend : (((pend >> rot) | (pend << (16U - rot))) & 0xFFFFU);
+                while (rem != 0U) {
+                    const uint32_t rp = static_cast<uint32_t>(__builtin_ctz(rem));
+                    rem &= (rem - 1U);
+                    const int32_t p = static_cast<int32_t>((rp + rot) & 15U);
+                    __gm__ volatile int32_t* sig = DspineFlagPtr(comm_win_gm, epoch, r_sub * 16 + p);
+                    dcci_cacheline(reinterpret_cast<__gm__ uint8_t*>(
+                        const_cast<__gm__ int32_t*>(sig)));
+                    if (*sig == sig_val) {
+                        __gm__ bfloat16_t* loc_p = reinterpret_cast<__gm__ bfloat16_t*>(
+                            DspinePayloadPtr(comm_win_gm, epoch, p))
+                            + static_cast<int64_t>(r_sub) * push_elems;
+                        GlobalTensor<bfloat16_t> g_p;
+                        g_p.SetGlobalBuffer(loc_p, push_elems);
+                        DataCopy(stage[p * c_elems], g_p[k16 * kCols], cp_rem);
+                        pend &= ~(1U << p);
+                    }
                 }
             }
             Fence<HardEvent::MTE2_V>();
