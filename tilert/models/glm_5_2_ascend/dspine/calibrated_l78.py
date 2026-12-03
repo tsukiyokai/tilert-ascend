@@ -3253,7 +3253,7 @@ def build_draft_l78_k110419(
         build_sh = _render_l78_build_script(
             out, _cann_root(), _site_root(), tuple(missing_or_stale), ws
         )
-        sh_path = out / "build_p2.sh"
+        sh_path = out / f"build_p2_{ver}.sh"
         sh_path.write_text(build_sh, encoding="utf-8")
         subprocess.run(["bash", str(sh_path)], check=True)
 
