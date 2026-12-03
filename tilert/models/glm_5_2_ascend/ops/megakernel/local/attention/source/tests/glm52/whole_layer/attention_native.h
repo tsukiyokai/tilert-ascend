@@ -25,6 +25,9 @@
 #ifdef K112840_UNION_SFA
 #include "union_sfa_native.h"
 #endif
+#ifdef K113500_DIRECT_PAGE_SFA
+#include "direct_sfa_native.h"
+#endif
 #ifndef DRAFT_SFA_TOPK
 #define DRAFT_SFA_TOPK kTopK
 #endif
@@ -537,6 +540,16 @@ __aicore__ inline void SfaPhase(AscendC::TPipe& pipe, const Config& config,
             (tiling.baseParams.sparseMode == 3) &&
             (tiling.innerSplitParams.mBaseSize == kHeads) &&
             (key == nullptr);
+#ifdef K113500_DIRECT_PAGE_SFA
+        bool direct_ok = false;
+        if (use_pre_resolved) {
+            direct_ok = direct_sfa::RunDirectPageSfa(
+                pipe, config, query, rope, args.kv_cache, args.rope_cache,
+                pre_resolved_topk, args.kv_lengths, args.page_table,
+                workspace, eff_output, config.sfa_bytes);
+        }
+        if (!direct_ok) {
+#endif
 #ifdef K112840_UNION_SFA
         bool union_ok = false;
         if (use_pre_resolved) {
@@ -559,6 +572,9 @@ __aicore__ inline void SfaPhase(AscendC::TPipe& pipe, const Config& config,
         attention.SetTreeMaskGm(eff_mask_gm);
         attention.Process();
 #ifdef K112840_UNION_SFA
+        }
+#endif
+#ifdef K113500_DIRECT_PAGE_SFA
         }
 #endif
     }

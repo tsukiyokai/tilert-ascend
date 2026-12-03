@@ -164,6 +164,7 @@ def _r4_flags(world_size: int = 16) -> tuple[str, ...]:
             "-DL78_W24_FRONT_K32D=1",
             "-DL78_W24_FRONT_Q16=1",
             "-DL78_W24_INDEXER_24C=1",
+            "-DK113500_DIRECT_PAGE_SFA=1",
         )
     return R4_FLAGS
 
