@@ -3078,7 +3078,7 @@ __aicore__ inline void RunDraftHeadTopk(
                         mad.cmatrixSource = false;
                         mad.cmatrixInitVal = (kc == 0 && sub == 0);
                         Mmad(l0c[nb * 512], l0a[ai][sub * 2048], l0b[lbi], mad);
-                        if (b_iter == total_b_tiles - 1 && sub == 3) {
+                        if (n32_cnt < 5 || (b_iter == total_b_tiles - 1 && sub == 3)) {
                             PipeBarrier<PIPE_M>();
                         }
                         SetFlag<HardEvent::M_MTE1>(lb_ev);
