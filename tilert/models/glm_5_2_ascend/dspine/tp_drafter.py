@@ -407,7 +407,7 @@ def _pack_mm2_nz(w_eh_step, k_inner: int):
     max_d = int(w_eh_step.shape[0])
     k_steps = 768 // k_inner
     k_16 = k_inner // 16
-    n_sub = 64 if k_inner <= 128 else (32 if k_inner == 256 else 16)
+    n_sub = 256 if k_inner == 64 else (64 if k_inner <= 128 else (32 if k_inner == 256 else 16))
     n_chunks = 256 // n_sub
     n_1 = n_sub // 16
     wt2 = w_eh_step.transpose(-1, -2).contiguous()
@@ -729,7 +729,7 @@ class CalibratedL78V3Runner:
         self.compact_stream = torch.npu.Stream(device=dev)
         self._ev_cmp_fork = torch.npu.Event(enable_timing=False)
         self._ev_cmp_join = torch.npu.Event(enable_timing=False)
-        self.mm2_k_inner = 128
+        self.mm2_k_inner = 64
         self.rot_w_step_nz = None
         self.w_eh_step_nz = None
         self.walk_steps_host = None

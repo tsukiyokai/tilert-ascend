@@ -1616,7 +1616,7 @@ __aicore__ __attribute__((noinline)) void CubeMm1(
 {
     if ASCEND_IS_AIC {
         constexpr int32_t kTile = 16;
-        constexpr int32_t kInner = 128;
+        constexpr int32_t kInner = 512;
         constexpr int32_t kHidden = 6144;
         constexpr int32_t kSteps = kHidden / kInner;
         constexpr int32_t kStage = kTile * kInner;
@@ -1844,7 +1844,9 @@ __aicore__ __attribute__((noinline)) void CubeMm2Impl(
                         a_l0[kc * k16 * 256],
                         b_l0[buf * kBChunk],
                         mad);
-                    AscendC::PipeBarrier<PIPE_M>();
+                    if constexpr ((NSub / 16) < 10) {
+                        AscendC::PipeBarrier<PIPE_M>();
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(ev);
                 }
             }
@@ -1874,8 +1876,11 @@ __aicore__ inline void CubeMm2(
     AscendC::TPipe& pipe, uint64_t a_gm_addr, uint64_t b_nz_gm_addr, uint64_t c_gm_addr,
     int32_t eff, int32_t k_inner)
 {
-    (void)k_inner;
-    CubeMm2Impl<128, 64>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
+    if (k_inner == 64) {
+        CubeMm2Impl<64, 256>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
+    } else {
+        CubeMm2Impl<128, 64>(pipe, a_gm_addr, b_nz_gm_addr, c_gm_addr, eff);
+    }
 }
 
 template <bool kHasL79>
@@ -2447,7 +2452,9 @@ __aicore__ __attribute__((noinline)) void CubeFc3l(
                         a_l0[kc * k16 * 256],
                         b_l0[buf * kBChunk],
                         mad);
-                    AscendC::PipeBarrier<PIPE_M>();
+                    if constexpr ((NSub / 16) < 10) {
+                        AscendC::PipeBarrier<PIPE_M>();
+                    }
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(ev);
                 }
             }
